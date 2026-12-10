@@ -2,6 +2,8 @@
 
 独立运行的 L4D2 QQ 官方机器人，支持服务器查询、玩家列表、黑盒语音和服务器管理。默认使用带连接按钮的 QQ 原生卡片回复，提供网页配置界面。
 
+[![在 Sealos 广州区一键部署](https://raw.githubusercontent.com/labring-actions/templates/main/Deploy-on-Sealos.svg)](https://template.gzg.sealos.run/deploy?templateName=l4d2-qq-bot "在 Sealos 广州区一键部署")
+
 ## Docker 镜像启动
 
 新建 `.env` 文件，填写 QQ 机器人凭据和配置页密码：
