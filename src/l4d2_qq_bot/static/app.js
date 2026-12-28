@@ -85,6 +85,7 @@ function createEmptyGroup() {
   return {
     group_openid: "",
     name: "",
+    overview_aliases: [],
     hh_room_id: "",
     admin_openids: [],
     admin_remarks: {},
@@ -115,6 +116,10 @@ function asText(value) {
   return "";
 }
 
+function splitAliases(value) {
+  return value.split(/[,，]/).map(item => item.trim()).filter(Boolean);
+}
+
 function normalizeConfig(rawConfig) {
   const source = isPlainObject(rawConfig) ? rawConfig : {};
   const groups = Array.isArray(source.groups) ? source.groups : [];
@@ -131,6 +136,7 @@ function normalizeConfig(rawConfig) {
       ...group,
       group_openid: asText(group.group_openid),
       name: asText(group.name),
+      overview_aliases: Array.isArray(group.overview_aliases) ? group.overview_aliases : [],
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
         ? [...new Set(group.admin_openids.map(asText).filter(Boolean))]
@@ -549,6 +555,11 @@ function createGroupCard(group, groupIndex) {
           <span class="field-hint">该群组对应的语音房间，可留空</span>
           <input type="text" data-field="hh_room_id" autocomplete="off" placeholder="Room ID" />
         </label>
+        <label class="field">
+          <span class="field-label">综合查询别名</span>
+          <span class="field-hint">用中文或英文逗号分隔，可留空。“综合查询”始终可用</span>
+          <input type="text" data-field="overview_aliases" autocomplete="off" placeholder="例如 查服，在线人数，查全服" />
+        </label>
         <div class="admin-editor">
           <span class="field-label">管理员用户</span>
           <span class="field-hint">在群中发送“获取用户ID”查询自己，或发送“获取用户ID @某人”查询指定成员，再复制结果；请通过 QQ 的 @ 功能选择成员。支持回车或逗号批量添加，每个 ID 可单独填写备注。</span>
@@ -578,6 +589,7 @@ function createGroupCard(group, groupIndex) {
   const groupNameInput = details.querySelector('input[data-field="name"]');
   const groupIdInput = details.querySelector('input[data-field="group_openid"]');
   const roomIdInput = details.querySelector('input[data-field="hh_room_id"]');
+  const overviewAliasesInput = details.querySelector('input[data-field="overview_aliases"]');
   const adminInput = details.querySelector(".admin-input");
   const adminList = details.querySelector(".admin-list");
   const serversList = details.querySelector(".servers-list");
@@ -595,6 +607,8 @@ function createGroupCard(group, groupIndex) {
   groupIdInput.dataset.path = `groups.${groupIndex}.group_openid`;
   roomIdInput.value = group.hh_room_id;
   roomIdInput.dataset.path = `groups.${groupIndex}.hh_room_id`;
+  overviewAliasesInput.value = group.overview_aliases.join(", ");
+  overviewAliasesInput.dataset.path = `groups.${groupIndex}.overview_aliases`;
   updateGroupSummary();
 
   groupNameInput.addEventListener("input", () => {
@@ -610,6 +624,10 @@ function createGroupCard(group, groupIndex) {
   roomIdInput.addEventListener("input", () => {
     group.hh_room_id = roomIdInput.value;
     updateGroupSummary();
+    markDirty();
+  });
+  overviewAliasesInput.addEventListener("input", () => {
+    group.overview_aliases = splitAliases(overviewAliasesInput.value);
     markDirty();
   });
 
@@ -826,7 +844,7 @@ function createServerCard(server, groupIndex, serverIndex) {
     input.value = fieldName === "aliases" ? (server.aliases || []).join(", ") : server[fieldName] || "";
     input.dataset.path = `groups.${groupIndex}.servers.${serverIndex}.${fieldName}`;
     input.addEventListener("input", () => {
-      server[fieldName] = fieldName === "aliases" ? input.value.split(/[,，]/).map(v => v.trim()).filter(Boolean) : input.value;
+      server[fieldName] = fieldName === "aliases" ? splitAliases(input.value) : input.value;
       if (fieldName === "name") {
         preview.textContent = input.value || "未命名服务器";
       }

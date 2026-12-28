@@ -63,7 +63,7 @@ def route_event(payload: dict[str, Any], config: AppConfig) -> RoutedCommand | N
         (item for item in config.groups if item.group_openid == message.group_openid), None
     )
     try:
-        command = parse_command(message.content)
+        command = parse_command(message.content, group)
     except ValueError:
         if group is None:
             return None
@@ -157,7 +157,7 @@ class BotApplication:
         )
         pending = bool(group and self.management and self.management.has_session(message))
         try:
-            command = parse_command(message.content)
+            command = parse_command(message.content, group)
             if group is None and (command is None or command.kind != CommandKind.GROUP_ID):
                 return True
             if command is None and not (self.management and self.management.has_session(message)):
@@ -242,7 +242,7 @@ class BotApplication:
         if group is None or (self.management and self.management.has_session(message)):
             return None
         try:
-            command = parse_command(message.content)
+            command = parse_command(message.content, group)
         except ValueError:
             return None
         if command is None:
@@ -451,7 +451,7 @@ class BotApplication:
             )
 
         try:
-            command = parse_command(message.content)
+            command = parse_command(message.content, group)
         except ValueError as exc:
             if pending:
                 await respond()

@@ -1,6 +1,6 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,6 +10,8 @@ from l4d2_qq_bot.config_store import ConfigStore
 from l4d2_qq_bot.demo import sample_config, sample_event, sample_statuses
 from l4d2_qq_bot.qq.protocol import GroupMessage
 from l4d2_qq_bot.qq.replies import ReplySession
+from l4d2_qq_bot.runtime import integrations
+from l4d2_qq_bot.services.query import QueryService
 from l4d2_qq_bot.web import create_web_app
 
 PASSWORD = "fixture-config-password"
@@ -90,6 +92,63 @@ async def test_save_validates_conflicts_and_applies_without_restart(
             assert "must-not-leak" not in await response.text()
         assert path.read_bytes() == raw
     assert len(applied) == 2  # Initial snapshot and one successful write.
+
+
+async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = sample_config().model_dump()
+    del legacy["groups"][0]["overview_aliases"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    settings = Settings(_env_file=None, web_password=PASSWORD)
+    client = AsyncMock()
+    query = AsyncMock(return_value=sample_statuses()[0])
+    monkeypatch.setattr(QueryService, "query", query)
+    app = BotApplication(client, load_config(path), settings, None, Mock())
+
+    def apply(config):
+        app.reconfigure(config, **integrations(http_session, config, settings))
+
+    store = ConfigStore(path, apply)
+    url = await local_server(create_web_app(settings, store)) + "/api/config"
+    app.start()
+    try:
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        group = data["config"]["groups"][0]
+        assert group["overview_aliases"] == []
+        event = sample_event()
+        event["d"]["content"] = "查服"
+        assert app.offer_event(event) and app.queue.empty()
+
+        group["overview_aliases"] = " 查服， ,ALL,all, 查服 "
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 200
+            saved = await response.json()
+        assert saved["config"]["groups"][0]["overview_aliases"] == ["查服", "ALL"]
+        assert load_config(path).groups[0].overview_aliases == ["查服", "ALL"]
+        assert app.offer_event(event)
+        await asyncio.wait_for(app.queue.join(), 1)
+        query.assert_awaited_once()
+        assert client.send_group.await_args.args[3]["msg_type"] == 2
+
+        saved["config"]["groups"][0]["overview_aliases"] = ["设置1服 fixture-private"]
+        async with http_session.post(url, headers=HEADERS, json=saved) as response:
+            assert response.status == 400
+            assert "fixture-private" not in await response.text()
+        async with http_session.get(url, headers=HEADERS) as response:
+            current = await response.json()
+        assert current["revision"] == saved["revision"]
+        assert current["config"]["groups"][0]["overview_aliases"] == ["查服", "ALL"]
+        current["config"]["groups"][0]["overview_aliases"] = []
+        async with http_session.post(url, headers=HEADERS, json=current) as response:
+            assert response.status == 200
+        event["d"]["id"] = "after-clear"
+        assert app.offer_event(event) and app.queue.empty()
+        assert load_config(path).groups[0].overview_aliases == []
+    finally:
+        await app.close()
 
 
 async def test_removed_workshop_settings_are_dropped_on_read_and_save(

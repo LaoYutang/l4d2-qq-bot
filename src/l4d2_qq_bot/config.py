@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .address import normalize_name, parse_address
+from .commands import command_text, overview_alias_available
+
+MAX_OVERVIEW_ALIASES = 20
 
 
 class ConfigModel(BaseModel):
@@ -100,10 +103,32 @@ class ServerConfig(ConfigModel):
 class GroupConfig(ConfigModel):
     group_openid: str = Field(min_length=1, max_length=128)
     name: str = Field(default="", max_length=80)
+    overview_aliases: list[str] = Field(default_factory=list, max_length=MAX_OVERVIEW_ALIASES)
     admin_openids: list[str] = Field(default_factory=list)
     admin_remarks: dict[str, Annotated[str, Field(max_length=80)]] = Field(default_factory=dict)
     hh_room_id: str = ""
     servers: list[ServerConfig] = Field(default_factory=list, max_length=32)
+
+    @field_validator("overview_aliases", mode="before")
+    @classmethod
+    def parse_overview_aliases(cls, value: Any) -> list[str]:
+        values = [value] if isinstance(value, str) else value
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise ValueError("综合查询别名应为逗号分隔的文字或字符串列表")
+        aliases: dict[str, str] = {}
+        for item in values:
+            for part in item.replace("，", ",").split(","):
+                alias = part.strip()
+                if not alias or alias == "综合查询":
+                    continue
+                if len(alias) > 80 or not alias.isprintable():
+                    raise ValueError("综合查询别名不能包含控制字符或超过 80 个字符")
+                if command_text(alias) != alias:
+                    raise ValueError("综合查询别名请勿带上 / 或机器人提及标记")
+                aliases.setdefault(alias.casefold(), alias)
+                if len(aliases) > MAX_OVERVIEW_ALIASES:
+                    raise ValueError(f"每群最多设置 {MAX_OVERVIEW_ALIASES} 个综合查询别名")
+        return list(aliases.values())
 
     @model_validator(mode="after")
     def unique_names(self) -> "GroupConfig":
@@ -113,6 +138,9 @@ class GroupConfig(ConfigModel):
             if len(keys) != len(set(keys)) or any(key in used for key in keys):
                 raise ValueError("同一群内服务器名称与别名不能重复")
             used.update(keys)
+        for index, alias in enumerate(self.overview_aliases, 1):
+            if not overview_alias_available(alias, self.servers):
+                raise ValueError(f"第 {index} 个综合查询别名与已有指令冲突，请换一个别名")
         if any(not member for member in self.admin_openids):
             raise ValueError("管理员 OpenID 不能为空")
         if len(self.admin_openids) != len(set(self.admin_openids)):

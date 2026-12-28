@@ -1,11 +1,16 @@
 """Pure command parsing, without framework event decorators."""
 
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from .address import normalize_name, parse_address
-from .config import ServerConfig
+
+if TYPE_CHECKING:
+    from .config import GroupConfig, ServerConfig
 
 
 class CommandKind(StrEnum):
@@ -35,8 +40,36 @@ def command_text(content: str) -> str:
     return content.removeprefix("/").strip()
 
 
-def parse_command(content: str) -> Command | None:
+def parse_command(content: str, group: GroupConfig | None = None) -> Command | None:
     content = command_text(content)
+    command = _parse_builtin(content)
+    if group and group.overview_aliases:
+        key = content.casefold()
+        is_alias = any(key == alias.casefold() for alias in group.overview_aliases)
+        if is_alias and _is_unmatched(command, group.servers):
+            return Command(CommandKind.OVERVIEW)
+    return command
+
+
+def overview_alias_available(alias: str, servers: list[ServerConfig]) -> bool:
+    # Restart confirmations and flash-transfer selections are handled outside the parser.
+    if alias in {"确认", "全部"} or re.fullmatch(r"[0-9]{1,3}(?:\s+[0-9]{1,3})*", alias):
+        return False
+    try:
+        command = _parse_builtin(alias.casefold())
+    except ValueError:
+        return False
+    return _is_unmatched(command, servers)
+
+
+def _is_unmatched(command: Command | None, servers: list[ServerConfig]) -> bool:
+    # “查询全部” is available unless “全部” already selects a server in this group.
+    return command is None or (
+        command.kind == CommandKind.QUERY and match_server(servers, command.argument) is None
+    )
+
+
+def _parse_builtin(content: str) -> Command | None:
     if content.casefold() in {"获取群id", "群id"}:
         return Command(CommandKind.GROUP_ID)
     if content.casefold() in {"获取用户id", "获取我的id", "我的id"}:

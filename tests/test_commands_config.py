@@ -78,6 +78,62 @@ def test_unmatched_server_and_group_do_not_route():
     assert route_event(event, config) is None
 
 
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        " 查服， , 查询全部,查服, ALL，all，综合查询, ",
+        [" 查服 ", "查询全部", "", "查服", "ALL", "all", "综合查询"],
+    ],
+)
+def test_overview_aliases_preserve_first_spelling_and_ignore_empty_entries(aliases):
+    data = sample_config().model_dump()
+    data["groups"][0]["overview_aliases"] = aliases
+    group = AppConfig.model_validate(data).groups[0]
+    assert group.overview_aliases == ["查服", "查询全部", "ALL"]
+    for text in ["查服", "查询全部", "all", "综合查询"]:
+        assert parse_command(text, group) == parse_command("综合查询")
+    assert parse_command("查服") is None
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "帮助",
+        "HELP",
+        "获取群ID",
+        "获取用户ID @成员",
+        "服务器列表 2",
+        "查询",
+        "查询 1 服",
+        "查询 合作服",
+        "1服语音",
+        "connect 203.0.113.10",
+        "重启1服",
+        "设置1服 status",
+        "https://qfile.qq.com/q/abc",
+        "确认",
+        "全部",
+        "1",
+        "01 2",
+    ],
+)
+def test_overview_aliases_reject_existing_commands(alias):
+    data = sample_config().model_dump()
+    data["groups"][0]["overview_aliases"] = [alias]
+    with pytest.raises(ValidationError, match="综合查询别名.*冲突"):
+        AppConfig.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "aliases", [["查\n服"], [123], "/查服", "查" * 81, [f"查{i}" for i in range(21)]]
+)
+def test_invalid_overview_aliases_are_rejected(aliases):
+    data = sample_config().model_dump()
+    data["groups"][0]["overview_aliases"] = aliases
+    with pytest.raises(ValidationError, match="overview_aliases"):
+        AppConfig.model_validate(data)
+
+
 def test_openids_are_strings_and_group_aliases_unique():
     data = sample_config().model_dump()
     invalid = copy.deepcopy(data)

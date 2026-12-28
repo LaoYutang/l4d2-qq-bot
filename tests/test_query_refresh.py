@@ -213,6 +213,72 @@ async def test_button_commands_follow_the_ordinary_group_message_path_and_cooldo
         await app.close()
 
 
+@pytest.mark.parametrize(
+    "event_type,text",
+    [
+        ("GROUP_AT_MESSAGE_CREATE", " <@!bot> /aLl "),
+        ("GROUP_MESSAGE_CREATE", "查询全部"),
+    ],
+)
+async def test_overview_aliases_share_card_and_cooldown_with_refresh(monkeypatch, event_type, text):
+    clock = [100.0]
+    monkeypatch.setattr(app_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    config = sample_config()
+    config.groups[0].overview_aliases = ["查服", "查询全部", "ALL"]
+    app, client, query = application(config=config)
+    try:
+        first = event(text, "alias")
+        first["t"] = event_type
+        assert app_module.route_event(first, config).command.kind == CommandKind.OVERVIEW
+        assert app.offer_event(first)
+        assert app.queue.qsize() == 1
+        assert app.offer_event(event(text, "alias"))
+        assert app.queue.qsize() == 1
+        app.start()
+        await asyncio.wait_for(app.queue.join(), 1)
+        payload = client.send_group.await_args.args[3]
+        assert payload["msg_type"] == 2
+        assert "- 👥 3/8" in payload["markdown"]["content"]
+        assert [b["action"]["data"] for b in controls(payload)] == ["查询 合作服", "综合查询"]
+        assert query.query.await_args.kwargs["include_players"] is False
+
+        assert app.offer_event(event("综合查询", "refresh"))
+        assert app.offer_event(event("查服", "another-alias"))
+        await asyncio.wait_for(app.queue.join(), 1)
+        query.query.assert_awaited_once()
+        client.send_group.assert_awaited_once()
+
+        clock[0] += 3
+        assert app.offer_event(event("综合查询", "after-cooldown"))
+        await asyncio.wait_for(app.queue.join(), 1)
+        assert query.query.await_count == 2
+        assert client.send_group.await_args.args[1:] == ("after-cooldown", 1, payload)
+    finally:
+        await app.close()
+
+
+async def test_overview_aliases_only_queue_whole_messages_in_their_own_group():
+    config = sample_config()
+    config.groups[0].overview_aliases = ["查服"]
+    config.groups.append(GroupConfig(group_openid="OTHER_GROUP", servers=config.groups[0].servers))
+    app, _, _ = application(config=config)
+    try:
+        for ignored in (
+            event("查服", "other", group="OTHER_GROUP"),
+            event("查服", "unknown", group="UNCONFIGURED"),
+            event("查服吗", "suffix"),
+            event("帮我查服", "prefix"),
+            event("查 服", "space"),
+        ):
+            assert app_module.route_event(ignored, config) is None
+            assert app.offer_event(ignored)
+            assert app.queue.empty()
+        assert app.offer_event(event("查服", "exact"))
+        assert app.queue.qsize() == 1
+    finally:
+        await app.close()
+
+
 async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(app_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
