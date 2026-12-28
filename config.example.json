@@ -19,6 +19,7 @@
       "name": "示例群",
       "overview_aliases": [],
       "show_overview_header": true,
+      "direct_server_query": false,
       "admin_openids": [],
       "admin_remarks": {},
       "hh_room_id": "",

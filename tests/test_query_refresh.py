@@ -143,13 +143,15 @@ async def test_offline_single_server_keeps_a_short_markdown_card_and_query_butto
         await app.close()
 
 
-async def test_all_player_quotes_and_query_keyboard_survive_pagination():
+@pytest.mark.parametrize("text", ["查询1服", "合作服"])
+async def test_all_player_quotes_and_query_keyboard_survive_pagination(text):
     players = tuple(Player(f"玩家[{i}]*", duration_seconds=i) for i in range(200))
     status = replace(sample_statuses()[0], players=players, player_count=200)
     app, client, _ = application(status=status)
     app.config.safe_mode = False
+    app.config.groups[0].direct_server_query = True
     try:
-        await handle(app, client, "查询1服")
+        await handle(app, client, text)
         calls = client.send_group.await_args_list
         assert 1 < len(calls) <= 5
         assert all("keyboard" not in call.args[3] for call in calls[:-1])
@@ -279,10 +281,72 @@ async def test_overview_aliases_only_queue_whole_messages_in_their_own_group():
         await app.close()
 
 
-async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypatch):
+async def test_direct_query_requires_a_whole_configured_selector():
+    config = sample_config()
+    group = config.groups[0]
+    group.direct_server_query = True
+    group.servers.append(
+        ServerConfig(name="重启1服", aliases=["Co Op", "11服"], address="203.0.113.20")
+    )
+    app, client, query = application(config=config)
+    try:
+        for text in ("帮我查1服", "合作服有人吗", "合作", "服", "1服！", "1服 11服", "Co Op 2"):
+            ignored = event(text, text)
+            assert app_module.route_event(ignored, config) is None
+            assert app.offer_event(ignored) and app.queue.empty()
+        assert app.offer_event(event("合作服", "unknown", group="UNCONFIGURED"))
+        assert app.queue.empty()
+
+        direct = event("  <@!bot> /cOo P  ", "direct")
+        direct["t"] = "GROUP_AT_MESSAGE_CREATE"
+        routed = app_module.route_event(direct, config)
+        assert routed.command.kind == CommandKind.QUERY and routed.server is group.servers[1]
+        assert app.offer_event(direct)
+        assert app.offer_event(event("CoOp", "direct"))
+        assert app.queue.qsize() == 1
+        app.start()
+        await asyncio.wait_for(app.queue.join(), 1)
+        query.query.assert_awaited_once_with(
+            "203.0.113.20:27015", alias="重启1服", allow_private=True, include_players=True
+        )
+        assert client.send_group.await_args.args[1] == "direct"
+        payload = client.send_group.await_args.args[3]
+        assert [b["action"]["data"] for b in controls(payload)] == ["综合查询", "查询 重启1服"]
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("first,second", [("1 服", "查询 合作服"), ("查询1服", "合作服")])
+async def test_direct_and_explicit_queries_share_cooldown_and_card(monkeypatch, first, second):
     clock = [100.0]
     monkeypatch.setattr(app_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     app, client, query = application()
+    app.config.groups[0].direct_server_query = True
+    app.start()
+    try:
+        assert app.offer_event(event(first, "first"))
+        await asyncio.wait_for(app.queue.join(), 1)
+        payload = client.send_group.await_args.args[3]
+        assert app.offer_event(event(second, "duplicate"))
+        await asyncio.wait_for(app.queue.join(), 1)
+        query.query.assert_awaited_once()
+        client.send_group.assert_awaited_once()
+
+        clock[0] += 2
+        assert app.offer_event(event(second, "after-cooldown"))
+        await asyncio.wait_for(app.queue.join(), 1)
+        assert query.query.await_count == 2
+        assert client.send_group.await_args.args[1:] == ("after-cooldown", 1, payload)
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("duplicate", ["查询 合作服", "合作服"])
+async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypatch, duplicate):
+    clock = [100.0]
+    monkeypatch.setattr(app_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    app, client, query = application()
+    app.config.groups[0].direct_server_query = True
     started, release, duplicate_seen = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def result(address, **kwargs):
@@ -305,7 +369,7 @@ async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypat
         assert app.offer_event(event("查询1服", "first"))
         await asyncio.wait_for(started.wait(), 1)
         clock[0] += 4
-        assert app.offer_event(event("查询 合作服", "duplicate"))
+        assert app.offer_event(event(duplicate, "duplicate"))
         await asyncio.wait_for(duplicate_seen.wait(), 1)
         query.query.assert_awaited_once()
         release.set()

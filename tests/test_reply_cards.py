@@ -411,11 +411,14 @@ async def test_rcon_immediate_redacted_result_is_plain_text():
         await app.close()
 
 
-async def test_flash_choices_and_submission_result_are_plain_text():
+@pytest.mark.parametrize("direct", [False, True])
+async def test_flash_choices_and_submission_result_are_plain_text(direct):
     client = AsyncMock()
     config = sample_config()
     config.groups[0].admin_openids = ["DEMO_MEMBER_OPENID"]
+    config.groups[0].direct_server_query = direct
     server = config.groups[0].servers[0]
+    server.aliases.extend(["1", "全部"])
     server.panel_url = "https://panel.example"
     server.panel_token = "fixture-panel-token"
     http = AsyncMock()

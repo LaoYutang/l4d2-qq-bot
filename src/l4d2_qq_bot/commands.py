@@ -43,11 +43,17 @@ def command_text(content: str) -> str:
 def parse_command(content: str, group: GroupConfig | None = None) -> Command | None:
     content = command_text(content)
     command = _parse_builtin(content)
-    if group and group.overview_aliases:
+    if group is None:
+        return command
+    if group.overview_aliases:
         key = content.casefold()
         is_alias = any(key == alias.casefold() for alias in group.overview_aliases)
         if is_alias and _is_unmatched(command, group.servers):
             return Command(CommandKind.OVERVIEW)
+    # Only plain messages can be server selectors. Never reinterpret a command
+    # (even one with an unknown target) or parse the configured name as a command.
+    if command is None and group.direct_server_query and match_server(group.servers, content):
+        return Command(CommandKind.QUERY, content)
     return command
 
 

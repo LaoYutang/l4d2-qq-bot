@@ -158,6 +158,58 @@ async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
         await app.close()
 
 
+async def test_direct_server_query_is_opt_in_and_applies_per_group_on_save(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = sample_config().model_dump(exclude_defaults=True)
+    group = legacy["groups"][0]
+    legacy["groups"].append({**group, "group_openid": "OTHER_GROUP"})
+    app, client, query, url = await start_configurable_bot(
+        legacy, path, local_server, http_session, monkeypatch
+    )
+
+    def offer(identifier, content="1服", group_id=group["group_openid"]):
+        event = sample_event()
+        event["t"] = "GROUP_MESSAGE_CREATE"
+        event["d"].update(content=content, id=identifier, group_openid=group_id)
+        event["d"]["author"]["member_openid"] = f"member-{identifier}"
+        assert app.offer_event(event)
+
+    try:
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        assert all(g["direct_server_query"] is False for g in data["config"]["groups"])
+        offer("legacy")
+        assert app.queue.empty()
+
+        data["config"]["groups"][0]["direct_server_query"] = True
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 200
+        offer("other", group_id="OTHER_GROUP")
+        assert app.queue.empty()
+        offer("enabled")
+        await asyncio.wait_for(app.queue.join(), 1)
+        query.assert_awaited_once()
+        assert client.send_group.await_args.args[:2] == (group["group_openid"], "enabled")
+
+        async with http_session.get(url, headers=HEADERS) as response:
+            saved = await response.json()
+        assert [g["direct_server_query"] for g in saved["config"]["groups"]] == [True, False]
+        saved["config"]["groups"][0]["direct_server_query"] = False
+        async with http_session.post(url, headers=HEADERS, json=saved) as response:
+            assert response.status == 200
+        offer("disabled")
+        assert app.queue.empty()
+        offer("explicit", "查询1服")
+        await asyncio.wait_for(app.queue.join(), 1)
+        assert query.await_count == 2
+        assert client.send_group.await_args.args[1] == "explicit"
+        assert load_config(path).groups[0].direct_server_query is False
+    finally:
+        await app.close()
+
+
 async def test_overview_header_is_live_and_group_specific_for_alias_and_refresh(
     local_server, http_session, tmp_path, monkeypatch
 ):

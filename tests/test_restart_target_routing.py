@@ -7,7 +7,7 @@ import pytest
 from l4d2_qq_bot.app import BotApplication, route_event
 from l4d2_qq_bot.commands import parse_command
 from l4d2_qq_bot.config import AppConfig, GroupConfig, ServerConfig, Settings
-from l4d2_qq_bot.demo import sample_event
+from l4d2_qq_bot.demo import sample_event, sample_statuses
 from l4d2_qq_bot.qq.protocol import GroupMessage
 from l4d2_qq_bot.services.management import ManagementService
 
@@ -141,6 +141,32 @@ async def test_matched_restarts_require_permission_and_explicit_confirmation(
             server.address, server.rcon_password, "_restart"
         )
         assert not service.has_session(message)
+
+
+@pytest.mark.parametrize("response", ["确认", "1服"])
+async def test_pending_restart_precedes_direct_query_even_during_cooldown(
+    config, restart_case, response
+):
+    app, service, client = restart_case
+    group = config.groups[0]
+    group.direct_server_query = True
+    group.servers[0].aliases.append("确认")
+    app.query_service.query.return_value = sample_statuses()[0]
+    app.start()
+    for identifier, text in [("query", "1服"), ("restart", "重启1服"), ("response", response)]:
+        assert app.offer_event(restart_event(text, message_id=identifier))
+        await asyncio.wait_for(app.queue.join(), 2)
+    app.query_service.query.assert_awaited_once()
+    assert [call.args[1] for call in client.send_group.await_args_list] == [
+        "query",
+        "restart",
+        "response",
+    ]
+    if response == "确认":
+        service.rcon.execute.assert_awaited_once_with("127.0.0.1:27015", "fixture-rcon", "_restart")
+    else:
+        service.rcon.execute.assert_not_awaited()
+        assert client.send_group.await_args.args[3]["content"] == "已取消"
 
 
 @pytest.mark.parametrize("member", ["visitor", "admin"])

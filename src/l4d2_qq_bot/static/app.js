@@ -87,6 +87,7 @@ function createEmptyGroup() {
     name: "",
     overview_aliases: [],
     show_overview_header: true,
+    direct_server_query: false,
     hh_room_id: "",
     admin_openids: [],
     admin_remarks: {},
@@ -139,6 +140,7 @@ function normalizeConfig(rawConfig) {
       name: asText(group.name),
       overview_aliases: Array.isArray(group.overview_aliases) ? group.overview_aliases : [],
       show_overview_header: group.show_overview_header !== false,
+      direct_server_query: group.direct_server_query === true,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
         ? [...new Set(group.admin_openids.map(asText).filter(Boolean))]
@@ -573,6 +575,17 @@ function createGroupCard(group, groupIndex) {
             <span class="switch-text" aria-hidden="true"></span>
           </label>
         </div>
+        <div class="toggle-field field-wide">
+          <div>
+            <label class="field-label" for="direct-query-${groupIndex}">服名直接查询</label>
+            <span class="field-hint" id="direct-query-hint-${groupIndex}">开启后，直接发送完整的服务器名称或别名即可查询，例如“1服”或“合作服”。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="direct-query-${groupIndex}" data-field="direct_server_query" aria-describedby="direct-query-hint-${groupIndex}" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" aria-hidden="true"></span>
+          </label>
+        </div>
         <div class="admin-editor">
           <span class="field-label">管理员用户</span>
           <span class="field-hint">在群中发送“获取用户ID”查询自己，或发送“获取用户ID @某人”查询指定成员，再复制结果；请通过 QQ 的 @ 功能选择成员。支持回车或逗号批量添加，每个 ID 可单独填写备注。</span>
@@ -603,7 +616,6 @@ function createGroupCard(group, groupIndex) {
   const groupIdInput = details.querySelector('input[data-field="group_openid"]');
   const roomIdInput = details.querySelector('input[data-field="hh_room_id"]');
   const overviewAliasesInput = details.querySelector('input[data-field="overview_aliases"]');
-  const overviewHeaderInput = details.querySelector('input[data-field="show_overview_header"]');
   const adminInput = details.querySelector(".admin-input");
   const adminList = details.querySelector(".admin-list");
   const serversList = details.querySelector(".servers-list");
@@ -623,8 +635,6 @@ function createGroupCard(group, groupIndex) {
   roomIdInput.dataset.path = `groups.${groupIndex}.hh_room_id`;
   overviewAliasesInput.value = group.overview_aliases.join(", ");
   overviewAliasesInput.dataset.path = `groups.${groupIndex}.overview_aliases`;
-  overviewHeaderInput.checked = group.show_overview_header;
-  overviewHeaderInput.dataset.path = `groups.${groupIndex}.show_overview_header`;
   updateGroupSummary();
 
   groupNameInput.addEventListener("input", () => {
@@ -646,10 +656,15 @@ function createGroupCard(group, groupIndex) {
     group.overview_aliases = splitAliases(overviewAliasesInput.value);
     markDirty();
   });
-  overviewHeaderInput.addEventListener("change", () => {
-    group.show_overview_header = overviewHeaderInput.checked;
-    markDirty();
-  });
+  for (const field of ["show_overview_header", "direct_server_query"]) {
+    const input = details.querySelector(`input[data-field="${field}"]`);
+    input.checked = group[field];
+    input.dataset.path = `groups.${groupIndex}.${field}`;
+    input.addEventListener("change", () => {
+      group[field] = input.checked;
+      markDirty();
+    });
+  }
 
   details.addEventListener("toggle", () => {
     if (details.open) openGroups.add(groupIndex);

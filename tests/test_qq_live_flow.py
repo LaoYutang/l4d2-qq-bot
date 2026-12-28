@@ -18,9 +18,17 @@ from l4d2_qq_bot.qq.replies import ReplySession, split_text
 
 
 @pytest.mark.parametrize("reply_format", ["image", "markdown"])
-@pytest.mark.parametrize("event_type", ["GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"])
+@pytest.mark.parametrize(
+    "event_type,content,direct",
+    [
+        ("GROUP_AT_MESSAGE_CREATE", "查询1服", False),
+        ("GROUP_MESSAGE_CREATE", "查询1服", False),
+        ("GROUP_AT_MESSAGE_CREATE", "<@bot> 1服", True),
+        ("GROUP_MESSAGE_CREATE", "合作服", True),
+    ],
+)
 async def test_ws_event_to_card_and_passive_reply(
-    reply_format, event_type, local_server, http_session, tmp_path
+    reply_format, event_type, content, direct, local_server, http_session, tmp_path
 ):
     received = []
     auth = []
@@ -41,7 +49,7 @@ async def test_ws_event_to_card_and_passive_reply(
         await ws.send_json({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "session"}})
         event = sample_event()
         event["t"] = event_type
-        event["d"]["content"] = "查询1服"
+        event["d"]["content"] = content
         await ws.send_json(event)
         # The same source message can arrive through both group event names.
         event["t"] = (
@@ -88,6 +96,7 @@ async def test_ws_event_to_card_and_passive_reply(
     )
     recorder = DiscoveryRecorder(settings.discovery_path)
     config = sample_config()
+    config.groups[0].direct_server_query = direct
     config.connect_base_url = "https://connect.example.test"
     queries = AsyncMock()
     queries.query.return_value = sample_statuses()[0]

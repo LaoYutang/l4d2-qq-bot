@@ -79,6 +79,39 @@ def test_unmatched_server_and_group_do_not_route():
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "帮助",
+        "获取群ID",
+        "获取用户ID",
+        "综合查询",
+        "查服",
+        "查询全部",
+        "查询1服",
+        "1服语音",
+        "服务器列表",
+        "connect 203.0.113.10",
+        "重启1服",
+        "设置1服 status",
+        "重启不存在",
+        "设置不存在 status",
+        "https://qfile.qq.com/q/fixture",
+    ],
+)
+def test_direct_server_query_never_replaces_an_existing_command(text):
+    data = sample_config().model_dump()
+    group = data["groups"][0]
+    group["overview_aliases"] = ["查服", "查询全部"]
+    group["servers"].append({"name": text, "address": "203.0.113.20"})
+    config = AppConfig.model_validate(data)
+    event = sample_event()
+    event["d"]["content"] = text
+    original = route_event(event, config)
+    config.groups[0].direct_server_query = True
+    assert route_event(event, config) == original
+
+
+@pytest.mark.parametrize(
     "aliases",
     [
         " 查服， , 查询全部,查服, ALL，all，综合查询, ",
