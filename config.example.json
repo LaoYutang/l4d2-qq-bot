@@ -18,6 +18,7 @@
       "group_openid": "REPLACE_WITH_GROUP_OPENID",
       "name": "示例群",
       "overview_aliases": [],
+      "show_overview_header": true,
       "admin_openids": [],
       "admin_remarks": {},
       "hh_room_id": "",

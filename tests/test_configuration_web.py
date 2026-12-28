@@ -94,12 +94,7 @@ async def test_save_validates_conflicts_and_applies_without_restart(
     assert len(applied) == 2  # Initial snapshot and one successful write.
 
 
-async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
-    local_server, http_session, tmp_path, monkeypatch
-):
-    path = tmp_path / "config.json"
-    legacy = sample_config().model_dump()
-    del legacy["groups"][0]["overview_aliases"]
+async def start_configurable_bot(legacy, path, local_server, http_session, monkeypatch):
     path.write_text(json.dumps(legacy), encoding="utf-8")
     settings = Settings(_env_file=None, web_password=PASSWORD)
     client = AsyncMock()
@@ -113,6 +108,18 @@ async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
     store = ConfigStore(path, apply)
     url = await local_server(create_web_app(settings, store)) + "/api/config"
     app.start()
+    return app, client, query, url
+
+
+async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = sample_config().model_dump()
+    del legacy["groups"][0]["overview_aliases"]
+    app, client, query, url = await start_configurable_bot(
+        legacy, path, local_server, http_session, monkeypatch
+    )
     try:
         async with http_session.get(url, headers=HEADERS) as response:
             data = await response.json()
@@ -147,6 +154,57 @@ async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
         event["d"]["id"] = "after-clear"
         assert app.offer_event(event) and app.queue.empty()
         assert load_config(path).groups[0].overview_aliases == []
+    finally:
+        await app.close()
+
+
+async def test_overview_header_is_live_and_group_specific_for_alias_and_refresh(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = sample_config().model_dump(exclude_defaults=True)
+    group = legacy["groups"][0]
+    group["overview_aliases"] = ["查服"]
+    legacy["groups"].append({**group, "group_openid": "OTHER_GROUP"})
+    app, client, _, url = await start_configurable_bot(
+        legacy, path, local_server, http_session, monkeypatch
+    )
+
+    async def send(command, identifier, group_id=group["group_openid"]):
+        event = sample_event()
+        event["d"].update(content=command, id=identifier, group_openid=group_id)
+        event["d"]["author"]["member_openid"] = f"member-{identifier}"
+        assert app.offer_event(event)
+        await asyncio.wait_for(app.queue.join(), 1)
+        target, message_id, sequence, payload = client.send_group.await_args.args
+        assert (target, message_id, sequence) == (group_id, identifier, 1)
+        return payload
+
+    try:
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        assert all(g["show_overview_header"] is True for g in data["config"]["groups"])
+        original = await send("综合查询", "legacy")
+        header = "# L4D2 服务器概览\n\n> 服务器: 1/1 在线\n> 人数: 3/8\n\n"
+        assert original["markdown"]["content"].startswith(header)
+
+        data["config"]["groups"][0]["show_overview_header"] = False
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 200
+        hidden = await send("查服", "alias")
+        assert hidden["markdown"]["content"] == original["markdown"]["content"].removeprefix(header)
+        assert hidden["keyboard"] == original["keyboard"]
+        assert await send("综合查询", "refresh") == hidden
+        assert await send("查服", "other", "OTHER_GROUP") == original
+        assert [g.show_overview_header for g in load_config(path).groups] == [False, True]
+
+        async with http_session.get(url, headers=HEADERS) as response:
+            saved = await response.json()
+        assert saved["config"]["groups"][0]["show_overview_header"] is False
+        saved["config"]["groups"][0]["show_overview_header"] = True
+        async with http_session.post(url, headers=HEADERS, json=saved) as response:
+            assert response.status == 200
+        assert await send("查服", "restored") == original
     finally:
         await app.close()
 

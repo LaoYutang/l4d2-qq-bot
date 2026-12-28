@@ -2,6 +2,7 @@
 
 import html
 import re
+from itertools import pairwise
 
 from ..domain import Card
 from .views import clean_text
@@ -15,6 +16,16 @@ def escape_text(value: str, limit: int = 200) -> str:
     # Escape list/separator markers without splitting hyphens inside URL hostnames.
     value = re.sub(r"^-", r"\\-", value)
     return value.replace("[", "&#91;").replace("]", "&#93;")
+
+
+def _is_overview_content(lines: list[str]) -> bool:
+    if "L4D2 服务器概览" in lines[:2]:
+        return True
+    # Without a header, look for a server followed by its indented details.
+    # Offline servers may appear before the first online one.
+    return any(
+        heading.startswith("[") and detail[:1].isspace() for heading, detail in pairwise(lines)
+    )
 
 
 def _is_voice_content(lines: list[str]) -> bool:
@@ -37,7 +48,7 @@ def markdown_text(
     first = True
     in_player_list = player_list_continuation
     lines = content.splitlines()
-    is_overview = overview_continuation or "L4D2 服务器概览" in lines[:2]
+    is_overview = overview_continuation or _is_overview_content(lines)
     is_server = not is_overview and any(line.startswith(("地址: ", "地图: ")) for line in lines[:4])
     is_voice = voice_list_continuation or _is_voice_content(lines)
     for line in lines:
@@ -98,11 +109,11 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
     pages: list[tuple[str, str]] = []
     start = 0
     player_list_start = content.find("\n在线玩家:\n")
-    is_overview = "L4D2 服务器概览" in content.splitlines()[:2]
-    is_voice = _is_voice_content(content.splitlines())
+    lines = content.splitlines()
+    is_overview = _is_overview_content(lines)
+    is_voice = _is_voice_content(lines)
     while start < len(content):
         player_list_continuation = 0 <= player_list_start < start
-        overview_continuation = is_overview and start > 0
         voice_list_continuation = is_voice and start > 0
         lower, upper = 0, min(len(content) - start, max_bytes)
         while lower < upper:
@@ -110,7 +121,7 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
             formatted = markdown_text(
                 content[start : start + middle],
                 player_list_continuation=player_list_continuation,
-                overview_continuation=overview_continuation,
+                overview_continuation=is_overview,
                 voice_list_continuation=voice_list_continuation,
             )
             if len(formatted.encode("utf-8")) <= max_bytes:
@@ -128,7 +139,7 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
         formatted = markdown_text(
             plain,
             player_list_continuation=player_list_continuation,
-            overview_continuation=overview_continuation,
+            overview_continuation=is_overview,
             voice_list_continuation=voice_list_continuation,
         )
         if formatted.strip():

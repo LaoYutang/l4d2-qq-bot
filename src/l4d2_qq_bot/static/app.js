@@ -86,6 +86,7 @@ function createEmptyGroup() {
     group_openid: "",
     name: "",
     overview_aliases: [],
+    show_overview_header: true,
     hh_room_id: "",
     admin_openids: [],
     admin_remarks: {},
@@ -137,6 +138,7 @@ function normalizeConfig(rawConfig) {
       group_openid: asText(group.group_openid),
       name: asText(group.name),
       overview_aliases: Array.isArray(group.overview_aliases) ? group.overview_aliases : [],
+      show_overview_header: group.show_overview_header !== false,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
         ? [...new Set(group.admin_openids.map(asText).filter(Boolean))]
@@ -560,6 +562,17 @@ function createGroupCard(group, groupIndex) {
           <span class="field-hint">用中文或英文逗号分隔，可留空。“综合查询”始终可用</span>
           <input type="text" data-field="overview_aliases" autocomplete="off" placeholder="例如 查服，在线人数，查全服" />
         </label>
+        <div class="toggle-field field-wide">
+          <div>
+            <label class="field-label" for="overview-header-${groupIndex}">显示综合查询顶部概览</label>
+            <span class="field-hint" id="overview-hint-${groupIndex}">显示服务器概览标题、在线数量和总人数。关闭后直接显示服务器列表。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="overview-header-${groupIndex}" data-field="show_overview_header" aria-describedby="overview-hint-${groupIndex}" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" aria-hidden="true"></span>
+          </label>
+        </div>
         <div class="admin-editor">
           <span class="field-label">管理员用户</span>
           <span class="field-hint">在群中发送“获取用户ID”查询自己，或发送“获取用户ID @某人”查询指定成员，再复制结果；请通过 QQ 的 @ 功能选择成员。支持回车或逗号批量添加，每个 ID 可单独填写备注。</span>
@@ -590,6 +603,7 @@ function createGroupCard(group, groupIndex) {
   const groupIdInput = details.querySelector('input[data-field="group_openid"]');
   const roomIdInput = details.querySelector('input[data-field="hh_room_id"]');
   const overviewAliasesInput = details.querySelector('input[data-field="overview_aliases"]');
+  const overviewHeaderInput = details.querySelector('input[data-field="show_overview_header"]');
   const adminInput = details.querySelector(".admin-input");
   const adminList = details.querySelector(".admin-list");
   const serversList = details.querySelector(".servers-list");
@@ -609,6 +623,8 @@ function createGroupCard(group, groupIndex) {
   roomIdInput.dataset.path = `groups.${groupIndex}.hh_room_id`;
   overviewAliasesInput.value = group.overview_aliases.join(", ");
   overviewAliasesInput.dataset.path = `groups.${groupIndex}.overview_aliases`;
+  overviewHeaderInput.checked = group.show_overview_header;
+  overviewHeaderInput.dataset.path = `groups.${groupIndex}.show_overview_header`;
   updateGroupSummary();
 
   groupNameInput.addEventListener("input", () => {
@@ -628,6 +644,10 @@ function createGroupCard(group, groupIndex) {
   });
   overviewAliasesInput.addEventListener("input", () => {
     group.overview_aliases = splitAliases(overviewAliasesInput.value);
+    markDirty();
+  });
+  overviewHeaderInput.addEventListener("change", () => {
+    group.show_overview_header = overviewHeaderInput.checked;
     markDirty();
   });
 

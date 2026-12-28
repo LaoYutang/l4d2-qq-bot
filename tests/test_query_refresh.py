@@ -316,18 +316,24 @@ async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypat
         await app.close()
 
 
-@pytest.mark.parametrize("count", [0, 1, 3, 8, 9, 32])
-async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(count):
+@pytest.mark.parametrize(
+    "count,show_header",
+    [(0, True), (1, True), (3, True), (8, True), (9, True), (32, True), (32, False)],
+)
+async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(count, show_header):
     config = sample_config()
+    config.groups[0].show_overview_header = show_header
     config.groups[0].servers = [
         ServerConfig(name=f"{i + 1}服", address=f"203.0.113.{i + 1}:27015")
         for i in range(max(1, count))
     ]
-    status = replace(sample_statuses()[0], player_count=3 if count else 0)
+    status = replace(sample_statuses()[0], player_count=3 if count else 0, map_name="地图" * 10)
     app, client, _ = application(config=config, status=status)
     try:
         await handle(app, client, "综合查询")
         calls = client.send_group.await_args_list
+        if count == 32:
+            assert 1 < len(calls) <= 5
         assert all("keyboard" not in c.args[3] for c in calls[:-1])
         payload = calls[-1].args[3]
         rows = payload["keyboard"]["content"]["rows"]
@@ -340,6 +346,7 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(co
             ("再次查询", "综合查询"),
         ]
         body = "\n".join(c.args[3]["markdown"]["content"] for c in calls)
+        assert ("L4D2 服务器概览" in body) is show_header
         assert ("仅显示前 8 台" in body) is (count > 8)
         for server in config.groups[0].servers:
             assert f"&#91;{server.name}&#93;" in body

@@ -519,6 +519,11 @@ input[aria-invalid="true"] {
   background: var(--accent);
 }
 
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 .switch input:checked + .switch-track .switch-thumb {
   transform: translateX(20px);
 }

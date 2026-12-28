@@ -172,17 +172,21 @@ def truncate_width(text: str, width: int) -> str:
     return result + "..."
 
 
-def overview_text(statuses: list[ServerStatus], *, demo: bool = False) -> str:
+def overview_text(
+    statuses: list[ServerStatus], *, show_header: bool = True, demo: bool = False
+) -> str:
     online = [s for s in statuses if s.online]
     lengths = [len(f"{s.player_count}/{s.max_players}") for s in online]
     player_width = max(lengths, default=0)
-    lines = [
-        "L4D2 服务器概览",
-        f"服务器: {len(online)}/{len(statuses)} 在线",
-        f"人数: {sum(s.player_count for s in online)}/{sum(s.max_players for s in online)}",
-    ]
-    if demo:
-        lines.insert(0, "模拟数据")
+    lines = ["模拟数据"] if demo else []
+    if show_header:
+        lines.extend(
+            [
+                "L4D2 服务器概览",
+                f"服务器: {len(online)}/{len(statuses)} 在线",
+                f"人数: {sum(s.player_count for s in online)}/{sum(s.max_players for s in online)}",
+            ]
+        )
     for status in statuses:
         prefix = f"[{clean_text(status.alias)}]"
         if not status.online:
@@ -203,10 +207,19 @@ def overview_text(statuses: list[ServerStatus], *, demo: bool = False) -> str:
     return "\n".join(lines)
 
 
-def overview_card(statuses: list[ServerStatus], *, demo: bool = False) -> Card:
+def overview_card(
+    statuses: list[ServerStatus], *, show_header: bool = True, demo: bool = False
+) -> Card:
     visible = statuses[:8]
-    online = [status for status in statuses if status.online]
     label = "模拟数据 · " if demo else ""
+    subtitle = ""
+    if show_header:
+        online = [status for status in statuses if status.online]
+        subtitle = (
+            f"{label}{len(online)}/{len(statuses)} 台在线 · "
+            f"{sum(status.player_count for status in online)} / "
+            f"{sum(status.max_players for status in online)} 人"
+        )
     sections = []
     for status in visible:
         if status.online:
@@ -232,15 +245,11 @@ def overview_card(statuses: list[ServerStatus], *, demo: bool = False) -> Card:
             (*sections[-1].lines, f"另有 {len(statuses) - 8} 台服务器需在后续卡片展示。"),
         )
     return Card(
-        title="L4D2 服务器概览",
-        subtitle=(
-            f"{label}{len(online)}/{len(statuses)} 台在线 · "
-            f"{sum(status.player_count for status in online)} / "
-            f"{sum(status.max_players for status in online)} 人"
-        ),
+        title="L4D2 服务器概览" if show_header else "",
+        subtitle=subtitle,
         sections=tuple(sections) or (CardSection("暂无服务器", ("请先配置本群服务器。",)),),
         footer=f"{label}在线统计采用服务器报告 · L4D2 QQ BOT",
-        content=overview_text(statuses, demo=demo),
+        content=overview_text(statuses, show_header=show_header, demo=demo),
     )
 
 

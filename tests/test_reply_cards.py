@@ -7,6 +7,7 @@ import pytest
 
 from l4d2_qq_bot.app import BotApplication
 from l4d2_qq_bot.cards.markdown import markdown_card, markdown_text_pages
+from l4d2_qq_bot.cards.renderer import CardRenderer
 from l4d2_qq_bot.cards.views import overview_card, server_card, voice_card
 from l4d2_qq_bot.config import ServerConfig, Settings
 from l4d2_qq_bot.demo import sample_config, sample_event, sample_statuses
@@ -65,7 +66,8 @@ def test_overview_player_count_and_map_are_compact_list_items():
     assert sum(line.startswith("- ") for line in content.splitlines()) == 2
 
 
-def test_overview_details_keep_list_format_and_order_across_pages():
+@pytest.mark.parametrize("show_header", [True, False])
+def test_overview_details_keep_list_format_and_order_across_pages(show_header):
     statuses = [
         replace(
             sample_statuses()[0],
@@ -75,7 +77,7 @@ def test_overview_details_keep_list_format_and_order_across_pages():
         )
         for index in range(1, 33)
     ]
-    card = overview_card(statuses)
+    card = overview_card(statuses, show_header=show_header)
     pages = markdown_text_pages(card.content)
     assert 1 < len(pages) <= 5
     assert "".join(plain for _, plain in pages) == card.content
@@ -85,6 +87,51 @@ def test_overview_details_keep_list_format_and_order_across_pages():
     assert [line for content, _ in pages for line in visible_lines(content)] == [
         line.strip() for line in card.content.splitlines() if line.strip()
     ]
+
+
+def test_hidden_overview_header_only_removes_summary_even_with_offline_first():
+    online, offline, _ = sample_statuses()
+    statuses = [offline, replace(online, player_count=0, voice_count=2, map_name="[旅馆]*")]
+    original = overview_card(statuses)
+    hidden = overview_card(statuses, show_header=False)
+    assert hidden.content == original.content.split("\n", 3)[3]
+    assert hidden.content.startswith("[对抗服] 离线或无法连接\n[合作服]")
+    assert markdown_card(hidden) == markdown_card(original).split("\n\n", 2)[2]
+    assert "- 👥 0/8   🎧2\n- &#91;旅馆&#93;\\*" in markdown_card(hidden)
+
+
+@pytest.mark.parametrize("mode", ["image", "markdown"])
+async def test_hidden_overview_header_in_png_and_plain_text_fallback(mode):
+    client = AsyncMock()
+    config = sample_config()
+    config.groups[0].show_overview_header = False
+    settings = Settings(_env_file=None, reply_format=mode, connect_buttons=False)
+    renderer = CardRenderer()
+    query = AsyncMock()
+    status = sample_statuses()[0]
+    query.query.return_value = status
+    app = BotApplication(client, config, settings, renderer, Mock(), query_service=query)
+    message = replace(GroupMessage.from_payload(sample_event()), content="综合查询")
+    original = overview_card([status])
+    body = original.content.split("\n", 3)[3]
+    try:
+        if mode == "image":
+            client.upload_png.return_value.file_info = "fixture-image"
+        else:
+            client.send_group.side_effect = [QQAPIError(403, 304036), None]
+        await app.handle_message(message, ReplySession(client, message))
+        payload = client.send_group.await_args.args[3]
+        if mode == "image":
+            client.upload_png.assert_awaited_once_with(
+                message.group_openid, renderer.render(replace(original, content=body))
+            )
+            assert payload == {"msg_type": 7, "media": {"file_info": "fixture-image"}}
+        else:
+            assert payload["msg_type"] == 0
+            assert payload["content"].split("\n\n", 1)[1] == body
+        query.query.assert_awaited_once()
+    finally:
+        await app.close()
 
 
 @pytest.mark.parametrize(

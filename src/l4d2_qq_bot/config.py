@@ -104,6 +104,7 @@ class GroupConfig(ConfigModel):
     group_openid: str = Field(min_length=1, max_length=128)
     name: str = Field(default="", max_length=80)
     overview_aliases: list[str] = Field(default_factory=list, max_length=MAX_OVERVIEW_ALIASES)
+    show_overview_header: bool = True
     admin_openids: list[str] = Field(default_factory=list)
     admin_remarks: dict[str, Annotated[str, Field(max_length=80)]] = Field(default_factory=dict)
     hh_room_id: str = ""
