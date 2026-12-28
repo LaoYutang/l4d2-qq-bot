@@ -3,7 +3,15 @@
 import math
 import unicodedata
 
-from ..domain import Card, CardLink, CardSection, ServerStatus, VoiceStatus
+from ..domain import (
+    Card,
+    CardLink,
+    CardSection,
+    CompactDetail,
+    CompactRow,
+    ServerStatus,
+    VoiceStatus,
+)
 
 
 def clean_text(value: str, limit: int = 200) -> str:
@@ -187,13 +195,14 @@ def _has_visible_name(name: str) -> bool:
     )
 
 
-def overview_text(
+def _overview_body(
     statuses: list[ServerStatus],
     *,
-    show_header: bool = True,
-    show_server_label: bool = True,
-    demo: bool = False,
-) -> str:
+    show_header: bool,
+    show_server_label: bool,
+    compact: bool,
+    demo: bool,
+) -> tuple[str, tuple[CompactRow, ...]]:
     online = [s for s in statuses if s.online]
     lengths = [len(f"{s.player_count}/{s.max_players}") for s in online]
     player_width = max(lengths, default=0)
@@ -206,7 +215,12 @@ def overview_text(
                 f"人数: {sum(s.player_count for s in online)}/{sum(s.max_players for s in online)}",
             ]
         )
+    # Keep roles beside the source lines. Names can themselves look like Markdown
+    # or counts, and the page boundary may fall between a title and its details.
+    rows: list[CompactRow] = [None] * len(lines) if compact else []
     for status in statuses:
+        if compact:
+            rows.append("heading")
         prefix = f"[{_overview_field(status.alias)}]"
         if not status.online:
             lines.append(f"{prefix} 离线或无法连接")
@@ -214,21 +228,53 @@ def overview_text(
         server_name = _overview_field(status.server_name or "")
         title = truncate_width(server_name, 20)
         visible_name = title if title == server_name else title.removesuffix("...")
-        if not show_server_label and _has_visible_name(visible_name):
+        has_name = _has_visible_name(visible_name)
+        if compact and not has_name:
+            title = ""
+        if not show_server_label and has_name:
             prefix = ""
+        lines.append(f"{prefix} {title}".strip())
+        players = f"{status.player_count}/{status.max_players}"
+        # The map API returns plain text. Only the upstream pipe convention
+        # separates a suffix; dots and colons may be part of a custom title.
+        name = _overview_field(status.map_name or status.map_code).partition("|")[0].strip()
+        if compact:
+            if not _has_visible_name(name):
+                code = _overview_field(status.map_code)
+                name = code if _has_visible_name(code) else "未知地图"
+            row = CompactDetail(players, truncate_width(name, 28))
+            rows.append(row)
+            # A figure space keeps the width of a digit even when ordinary spaces collapse.
+            counts = players.ljust(player_width, "\u2007")
+            lines.append(f"👥 {counts} · {row.map_name}")
+            continue
         width = display_width(prefix)
         padding = "\u3000" * (width // 2) + " " * (width % 2) + " "
-        players = f"{status.player_count}/{status.max_players}"
         voice = f"   🎧{status.voice_count}" if status.voice_count is not None else ""
-        name = _overview_field(status.map_name or status.map_code).split("|")[0].strip()
         lines.extend(
             [
-                f"{prefix} {title}".strip(),
                 f"{padding}👥 {players}{' ' * ((player_width - len(players)) * 2)}{voice}",
                 f"{padding}{truncate_width(name, 40)}",
             ]
         )
-    return "\n".join(lines)
+    return "\n".join(lines), tuple(rows)
+
+
+def overview_text(
+    statuses: list[ServerStatus],
+    *,
+    show_header: bool = True,
+    show_server_label: bool = True,
+    compact: bool = False,
+    demo: bool = False,
+) -> str:
+    return _overview_body(
+        statuses,
+        show_header=show_header,
+        show_server_label=show_server_label,
+        compact=compact,
+        demo=demo,
+    )[0]
 
 
 def overview_card(
@@ -236,6 +282,7 @@ def overview_card(
     *,
     show_header: bool = True,
     show_server_label: bool = True,
+    compact: bool = False,
     demo: bool = False,
 ) -> Card:
     visible = statuses[:8]
@@ -272,14 +319,20 @@ def overview_card(
             sections[-1].heading,
             (*sections[-1].lines, f"另有 {len(statuses) - 8} 台服务器需在后续卡片展示。"),
         )
+    content, rows = _overview_body(
+        statuses,
+        show_header=show_header,
+        show_server_label=show_server_label,
+        compact=compact,
+        demo=demo,
+    )
     return Card(
         title="L4D2 服务器概览" if show_header else "",
         subtitle=subtitle,
         sections=tuple(sections) or (CardSection("暂无服务器", ("请先配置本群服务器。",)),),
         footer=f"{label}在线统计采用服务器报告 · L4D2 QQ BOT",
-        content=overview_text(
-            statuses, show_header=show_header, show_server_label=show_server_label, demo=demo
-        ),
+        content=content,
+        compact_rows=rows,
     )
 
 

@@ -4,7 +4,7 @@ import html
 import re
 from itertools import pairwise
 
-from ..domain import Card
+from ..domain import Card, CompactRow
 from .views import clean_text
 
 
@@ -42,6 +42,7 @@ def markdown_text(
     overview_headings: set[int] | None = None,
     line_offset: int = 0,
     voice_list_continuation: bool = False,
+    compact_rows: tuple[CompactRow, ...] = (),
 ) -> str:
     """Style the existing reply body without adding titles, labels or footer text."""
     blocks: list[str] = []
@@ -50,7 +51,7 @@ def markdown_text(
     lines = content.splitlines()
     if overview_headings is None:
         overview_headings = _overview_headings(lines)
-    is_overview = bool(overview_headings) or "L4D2 服务器概览" in lines[:2]
+    is_overview = bool(compact_rows or overview_headings) or "L4D2 服务器概览" in lines[:2]
     is_server = not is_overview and any(line.startswith(("地址: ", "地图: ")) for line in lines[:4])
     is_voice = voice_list_continuation or _is_voice_content(lines)
     for index, line in enumerate(lines, start=line_offset):
@@ -59,6 +60,14 @@ def markdown_text(
         text = escape_text(line[2:] if is_voice_member else line.lstrip(), len(line))
         if not text:
             blocks.append("")
+            continue
+        if index < len(compact_rows) and (role := compact_rows[index]):
+            row = f"**{text}**" if role == "heading" else text
+            if index > line_offset and compact_rows[index - 1]:
+                blocks[-1] += "\n" + row
+            else:
+                blocks.append(row)
+            first = False
             continue
         if index in overview_headings:
             blocks.append(f"**{text}**")
@@ -107,7 +116,9 @@ def markdown_text(
     return "\n\n".join(blocks)
 
 
-def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[str, str]]:
+def markdown_text_pages(
+    content: str, *, max_bytes: int = 3200, compact_rows: tuple[CompactRow, ...] = ()
+) -> list[tuple[str, str]]:
     """Paginate source text before formatting so escapes and styles stay complete.
 
     Each page keeps its original text for an explicitly rejected Markdown reply.
@@ -128,6 +139,7 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
             overview_headings=overview_headings,
             line_offset=line_offset,
             voice_list_continuation=is_voice and start > 0,
+            compact_rows=compact_rows,
         )
 
     while start < len(content):
@@ -158,7 +170,7 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
 def markdown_card(card: Card, *, connection_command: str = "", max_bytes: int = 3200) -> str:
     """Bound one message and reserve space for the connection command and footer."""
     if card.content:
-        content = markdown_text(card.content)
+        content = markdown_text(card.content, compact_rows=card.compact_rows)
         if len(content.encode("utf-8")) > max_bytes:
             content = (
                 content.encode("utf-8")[: max_bytes - 3].decode("utf-8", errors="ignore") + "…"

@@ -368,7 +368,7 @@ class BotApplication:
                 keyboard = {"content": {"rows": rows}}
                 command = "\n".join(filter(None, [command, *(text for _, text in query_actions)]))
             pages = (
-                markdown_text_pages(card.content)
+                markdown_text_pages(card.content, compact_rows=card.compact_rows)
                 if card.content
                 else [
                     (page, None)
@@ -571,6 +571,7 @@ class BotApplication:
                 statuses,
                 show_header=group.show_overview_header,
                 show_server_label=group.show_overview_server_label,
+                compact=group.compact_overview,
             )
             if (
                 len(eligible) > OVERVIEW_QUERY_BUTTONS

@@ -137,28 +137,41 @@ def test_overview_unicode_separators_do_not_shift_headings_across_pages():
     ]
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("mode", ["image", "markdown"])
 @pytest.mark.parametrize("show_label", [True, False])
-async def test_overview_switches_in_png_and_plain_text_fallback(mode, show_label):
+async def test_overview_switches_in_png_and_plain_text_fallback(mode, show_label, compact):
     client = AsyncMock()
     config = sample_config()
     group = config.groups[0]
     group.show_overview_header = False
     group.show_overview_server_label = show_label
+    group.compact_overview = compact
     settings = Settings(_env_file=None, reply_format=mode, connect_buttons=False)
     renderer = CardRenderer()
     query = AsyncMock()
     online, offline, unnamed = sample_statuses()
-    statuses = [replace(online, server_name="合作战役"), offline, replace(unnamed, server_name="")]
+    statuses = [
+        replace(online, server_name="合作战役", map_name="死亡中心 | 旅馆", voice_count=0),
+        offline,
+        replace(unnamed, server_name="", player_count=12),
+    ]
     group.servers = [ServerConfig(name=s.alias, address=s.address) for s in statuses]
     query.query.side_effect = statuses
     app = BotApplication(client, config, settings, renderer, Mock(), query_service=query)
     message = replace(GroupMessage.from_payload(sample_event()), content="综合查询")
-    original = overview_card(statuses)
-    body = original.content.split("\n", 3)[3]
-    if not show_label:
+    original = overview_card(statuses, show_header=False, compact=compact)
+    body = original.content
+    if compact:
+        if not show_label:
+            body = body.removeprefix("[合作服] ")
+        _, first, _, _, last = body.splitlines()
+        assert first == "👥 3/8\u2007\u2007 · 死亡中心"
+        assert last == "👥 12/16 · 重返学校 · 校园"
+    elif not show_label:
         _, players, map_name, rest = body.split("\n", 3)
         body = f"合作战役\n {players.lstrip()}\n {map_name.lstrip()}\n{rest}"
+    assert body.splitlines()[0] == ("[合作服] 合作战役" if show_label else "合作战役")
     assert "[对抗服] 离线或无法连接\n[三方图服]\n" in body
     try:
         if mode == "image":

@@ -88,6 +88,7 @@ function createEmptyGroup() {
     overview_aliases: [],
     show_overview_header: true,
     show_overview_server_label: true,
+    compact_overview: false,
     direct_server_query: false,
     hh_room_id: "",
     admin_openids: [],
@@ -142,6 +143,7 @@ function normalizeConfig(rawConfig) {
       overview_aliases: Array.isArray(group.overview_aliases) ? group.overview_aliases : [],
       show_overview_header: group.show_overview_header !== false,
       show_overview_server_label: group.show_overview_server_label !== false,
+      compact_overview: group.compact_overview === true,
       direct_server_query: group.direct_server_query === true,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
@@ -566,7 +568,7 @@ function createGroupCard(group, groupIndex) {
           <span class="field-hint">用中文或英文逗号分隔，可留空。“综合查询”始终可用</span>
           <input type="text" data-field="overview_aliases" autocomplete="off" placeholder="例如 查服，在线人数，查全服" />
         </label>
-        <div class="toggle-field field-wide">
+        <div class="toggle-field">
           <div>
             <label class="field-label" for="overview-header-${groupIndex}">显示综合查询顶部概览</label>
             <span class="field-hint" id="overview-hint-${groupIndex}">显示服务器概览标题、在线数量和总人数。关闭后直接显示服务器列表。</span>
@@ -577,7 +579,7 @@ function createGroupCard(group, groupIndex) {
             <span class="switch-text" aria-hidden="true"></span>
           </label>
         </div>
-        <div class="toggle-field field-wide">
+        <div class="toggle-field">
           <div>
             <label class="field-label" for="overview-server-label-${groupIndex}">显示综合查询服名标识</label>
             <span class="field-hint" id="overview-server-label-hint-${groupIndex}">关闭后，成功获取服务器名称时省略“[1服]”等前缀。查询失败或未返回名称时仍显示。</span>
@@ -588,7 +590,18 @@ function createGroupCard(group, groupIndex) {
             <span class="switch-text" aria-hidden="true"></span>
           </label>
         </div>
-        <div class="toggle-field field-wide">
+        <div class="toggle-field">
+          <div>
+            <label class="field-label" for="compact-overview-${groupIndex}">综合查询紧凑模式</label>
+            <span class="field-hint" id="compact-overview-hint-${groupIndex}">在线服分两行显示服名、游戏人数和地图，隐藏语音人数。地图名最多约 14 个汉字。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="compact-overview-${groupIndex}" data-field="compact_overview" aria-describedby="compact-overview-hint-${groupIndex}" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="toggle-field">
           <div>
             <label class="field-label" for="direct-query-${groupIndex}">服名直接查询</label>
             <span class="field-hint" id="direct-query-hint-${groupIndex}">开启后，直接发送完整的服务器名称或别名即可查询，例如“1服”或“合作服”。</span>
@@ -669,8 +682,8 @@ function createGroupCard(group, groupIndex) {
     group.overview_aliases = splitAliases(overviewAliasesInput.value);
     markDirty();
   });
-  for (const field of ["show_overview_header", "show_overview_server_label", "direct_server_query"]) {
-    const input = details.querySelector(`input[data-field="${field}"]`);
+  for (const input of details.querySelectorAll('.group-fields input[type="checkbox"][data-field]')) {
+    const field = input.dataset.field;
     input.checked = group[field];
     input.dataset.path = `groups.${groupIndex}.${field}`;
     input.addEventListener("change", () => {

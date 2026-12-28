@@ -380,15 +380,17 @@ async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypat
         await app.close()
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("show_label", [True, False])
 @pytest.mark.parametrize(
     "count,show_header",
     [(0, True), (1, True), (3, True), (8, True), (9, True), (32, True), (32, False)],
 )
 async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
-    count, show_header, show_label
+    count, show_header, show_label, compact
 ):
     config = sample_config()
+    config.groups[0].compact_overview = compact
     config.groups[0].show_overview_header = show_header
     config.groups[0].show_overview_server_label = show_label
     config.groups[0].servers = [
@@ -399,7 +401,8 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
         sample_statuses()[0],
         server_name="周末合作战役服务器",
         player_count=3 if count else 0,
-        map_name="地图" * 10,
+        # Escaped brackets force a second page even with short, unlabelled compact entries.
+        map_name="[地图]" * 3 + "战役：重返学校" if compact else "地图" * 10,
     )
     app, client, _ = application(config=config, status=status)
     try:
@@ -407,6 +410,7 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
         calls = client.send_group.await_args_list
         if count == 32:
             assert 1 < len(calls) <= 5
+        assert [c.args[1:3] for c in calls] == [("source", i + 1) for i in range(len(calls))]
         assert all("keyboard" not in c.args[3] for c in calls[:-1])
         payload = calls[-1].args[3]
         rows = payload["keyboard"]["content"]["rows"]
@@ -424,6 +428,9 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
         for server in config.groups[0].servers:
             assert (f"&#91;{server.name}&#93;" in body) is show_label
         assert body.count(f"{status.server_name}**") == max(1, count)
+        if compact:
+            detail = f"👥 {status.player_count}/8 · " + "&#91;地图&#93;" * 3 + "战役：重返..."
+            assert [line for line in body.splitlines() if "👥" in line] == [detail] * max(1, count)
         assert all(len(c.args[3]["markdown"]["content"].encode()) <= 3200 for c in calls)
     finally:
         await app.close()
@@ -469,18 +476,23 @@ async def test_overview_filters_empty_and_failed_servers_without_renumbering():
         await app.close()
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("text", ["综合查询", "查服", "查询1服", "1服", "服务器列表"])
-async def test_overview_server_label_is_scoped_to_group_and_command(text):
+async def test_overview_layout_is_scoped_to_group_and_command(text, compact):
     config = sample_config()
     group = config.groups[0]
     group.overview_aliases = ["查服"]
     group.direct_server_query = True
     config.groups.append(
         group.model_copy(
-            update={"group_openid": "OTHER_GROUP", "show_overview_server_label": False}
+            update={
+                "group_openid": "OTHER_GROUP",
+                "show_overview_server_label": False,
+                "compact_overview": compact,
+            }
         )
     )
-    status = replace(sample_statuses()[0], server_name="合作战役")
+    status = replace(sample_statuses()[0], server_name="合作战役", voice_count=2)
     app, client, _ = application(config=config, status=status)
     app.start()
     try:
@@ -493,6 +505,10 @@ async def test_overview_server_label_is_scoped_to_group_and_command(text):
             prefix = "&#91;合作服&#93; "
             body = original["markdown"]["content"]
             assert f"**{prefix}{status.server_name}**" in body
+            details = "\n\n- 👥 3/8   🎧2\n- 死亡中心 · 旅馆"
+            assert body.endswith(details)
+            if compact:
+                body = body.removesuffix(details) + "\n👥 3/8 · 死亡中心 · 旅馆"
             assert hidden["markdown"]["content"] == body.replace(prefix, "")
             assert hidden["keyboard"] == original["keyboard"]
         else:

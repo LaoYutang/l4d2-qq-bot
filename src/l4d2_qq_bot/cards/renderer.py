@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from ..domain import Card
+from ..domain import Card, CompactDetail
 from .views import clean_text
 
 FONT_CANDIDATES = (
@@ -122,17 +122,37 @@ class CardRenderer:
             raise ValueError("卡片超过 3 MiB，需要拆分后再上传")
         return data
 
+    def _draw_counts(self, draw: ImageDraw.ImageDraw, row: CompactDetail, y: int) -> None:
+        # System CJK fonts may lack both emoji and figure spaces. Draw the
+        # group symbol and position the columns in pixels.
+        color = "#e4ecdd"
+        for x in (49, 61):
+            draw.ellipse((x + 2, y + 6, x + 10, y + 14), fill=color)
+            draw.pieslice((x, y + 16, x + 12, y + 32), 180, 360, fill=color)
+        draw.text((80, y), row.players, font=self.body_font, fill=color)
+
     def _render_content(self, card: Card) -> bytes:
-        lines = []
-        for line in card.content.splitlines():
-            lines.extend(self._wrap(line, self.width - 96) if line else [""])
+        details = [r for r in card.compact_rows if isinstance(r, CompactDetail)]
+        map_x = 92 + max((round(self.body_font.getlength(r.players)) for r in details), default=0)
+        lines: list[tuple[int, str, CompactDetail | None]] = []
+        for index, line in enumerate(card.content.splitlines()):
+            row = card.compact_rows[index] if index < len(card.compact_rows) else None
+            if isinstance(row, CompactDetail):
+                for i, part in enumerate(self._wrap("· " + row.map_name, self.width - map_x - 48)):
+                    lines.append((map_x, part, row if i == 0 else None))
+            else:
+                for part in self._wrap(line, self.width - 96) if line else [""]:
+                    lines.append((48, part, None))
         maximum = (self.max_height - 96) // 38
         if len(lines) > maximum:
-            lines = lines[: maximum - 1] + ["…"]
+            lines = lines[: maximum - 1] + [(48, "…", None)]
         image = Image.new("RGB", (self.width, max(172, 96 + 38 * len(lines))), "#101711")
         draw = ImageDraw.Draw(image)
-        for index, line in enumerate(lines):
-            draw.text((48, 48 + index * 38), line, font=self.body_font, fill="#e4ecdd")
+        for index, (x, line, detail) in enumerate(lines):
+            y = 48 + index * 38
+            if detail is not None:
+                self._draw_counts(draw, detail, y)
+            draw.text((x, y), line, font=self.body_font, fill="#e4ecdd")
         output = io.BytesIO()
         image.save(output, format="PNG", optimize=True)
         return output.getvalue()

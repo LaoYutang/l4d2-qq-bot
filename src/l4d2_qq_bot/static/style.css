@@ -698,6 +698,20 @@ input[aria-invalid="true"] {
   margin-bottom: 22px;
 }
 
+.group-fields .toggle-field {
+  gap: 12px;
+  padding: 12px 14px;
+}
+
+.group-fields .toggle-field .field-label {
+  cursor: pointer;
+}
+
+.group-fields .switch {
+  flex-shrink: 0;
+  min-height: 44px;
+}
+
 .admin-editor {
   grid-column: 1 / -1;
   padding: 15px;
@@ -1131,7 +1145,7 @@ footer {
     display: none;
   }
 
-  .toggle-field {
+  .toggle-field.field-wide {
     align-items: flex-start;
     flex-direction: column;
   }

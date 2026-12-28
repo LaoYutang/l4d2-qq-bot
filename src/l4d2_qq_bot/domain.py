@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,15 @@ class CardSection:
 
 
 @dataclass(frozen=True, slots=True)
+class CompactDetail:
+    players: str
+    map_name: str
+
+
+CompactRow = Literal["heading"] | CompactDetail | None
+
+
+@dataclass(frozen=True, slots=True)
 class Card:
     title: str
     subtitle: str = ""
@@ -60,3 +70,5 @@ class Card:
     footer: str = "L4D2 · SERVER INTELLIGENCE"
     links: tuple[CardLink, ...] = ()
     content: str = ""
+    # Positions in the original body, before escaping and pagination.
+    compact_rows: tuple[CompactRow, ...] = ()
