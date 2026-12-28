@@ -210,8 +210,11 @@ async def test_direct_server_query_is_opt_in_and_applies_per_group_on_save(
         await app.close()
 
 
-async def test_overview_header_is_live_and_group_specific_for_alias_and_refresh(
-    local_server, http_session, tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("show_header", "show_label"), [(False, True), (True, False), (False, False)]
+)
+async def test_overview_switches_are_live_and_group_specific_for_alias_and_refresh(
+    local_server, http_session, tmp_path, monkeypatch, show_header, show_label
 ):
     path = tmp_path / "config.json"
     legacy = sample_config().model_dump(exclude_defaults=True)
@@ -236,24 +239,37 @@ async def test_overview_header_is_live_and_group_specific_for_alias_and_refresh(
         async with http_session.get(url, headers=HEADERS) as response:
             data = await response.json()
         assert all(g["show_overview_header"] is True for g in data["config"]["groups"])
+        assert all(g["show_overview_server_label"] is True for g in data["config"]["groups"])
         original = await send("综合查询", "legacy")
         header = "# L4D2 服务器概览\n\n> 服务器: 1/1 在线\n> 人数: 3/8\n\n"
-        assert original["markdown"]["content"].startswith(header)
+        label = "&#91;合作服&#93; "
+        expected = original["markdown"]["content"]
+        assert expected.startswith(header + "**" + label)
 
-        data["config"]["groups"][0]["show_overview_header"] = False
+        data["config"]["groups"][0].update(
+            show_overview_header=show_header, show_overview_server_label=show_label
+        )
         async with http_session.post(url, headers=HEADERS, json=data) as response:
             assert response.status == 200
+        if not show_header:
+            expected = expected.removeprefix(header)
+        if not show_label:
+            expected = expected.replace(label, "", 1)
         hidden = await send("查服", "alias")
-        assert hidden["markdown"]["content"] == original["markdown"]["content"].removeprefix(header)
+        assert hidden["markdown"]["content"] == expected
         assert hidden["keyboard"] == original["keyboard"]
         assert await send("综合查询", "refresh") == hidden
         assert await send("查服", "other", "OTHER_GROUP") == original
-        assert [g.show_overview_header for g in load_config(path).groups] == [False, True]
+        groups = load_config(path).groups
+        assert [g.show_overview_header for g in groups] == [show_header, True]
+        assert [g.show_overview_server_label for g in groups] == [show_label, True]
 
         async with http_session.get(url, headers=HEADERS) as response:
             saved = await response.json()
-        assert saved["config"]["groups"][0]["show_overview_header"] is False
-        saved["config"]["groups"][0]["show_overview_header"] = True
+        saved_group = saved["config"]["groups"][0]
+        assert saved_group["show_overview_header"] is show_header
+        assert saved_group["show_overview_server_label"] is show_label
+        saved_group.update(show_overview_header=True, show_overview_server_label=True)
         async with http_session.post(url, headers=HEADERS, json=saved) as response:
             assert response.status == 200
         assert await send("查服", "restored") == original

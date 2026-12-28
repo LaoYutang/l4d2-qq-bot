@@ -18,14 +18,13 @@ def escape_text(value: str, limit: int = 200) -> str:
     return value.replace("[", "&#91;").replace("]", "&#93;")
 
 
-def _is_overview_content(lines: list[str]) -> bool:
-    if "L4D2 服务器概览" in lines[:2]:
-        return True
-    # Without a header, look for a server followed by its indented details.
-    # Offline servers may appear before the first online one.
-    return any(
-        heading.startswith("[") and detail[:1].isspace() for heading, detail in pairwise(lines)
-    )
+def _overview_headings(lines: list[str]) -> set[int]:
+    # The indented player count identifies an online server even without either label.
+    return {
+        index
+        for index, (heading, detail) in enumerate(pairwise(lines))
+        if re.match(r"\S", heading) and re.match(r"\s+👥 \d+/\d+", detail)
+    }
 
 
 def _is_voice_content(lines: list[str]) -> bool:
@@ -40,7 +39,8 @@ def markdown_text(
     content: str,
     *,
     player_list_continuation: bool = False,
-    overview_continuation: bool = False,
+    overview_headings: set[int] | None = None,
+    line_offset: int = 0,
     voice_list_continuation: bool = False,
 ) -> str:
     """Style the existing reply body without adding titles, labels or footer text."""
@@ -48,15 +48,21 @@ def markdown_text(
     first = True
     in_player_list = player_list_continuation
     lines = content.splitlines()
-    is_overview = overview_continuation or _is_overview_content(lines)
+    if overview_headings is None:
+        overview_headings = _overview_headings(lines)
+    is_overview = bool(overview_headings) or "L4D2 服务器概览" in lines[:2]
     is_server = not is_overview and any(line.startswith(("地址: ", "地图: ")) for line in lines[:4])
     is_voice = voice_list_continuation or _is_voice_content(lines)
-    for line in lines:
+    for index, line in enumerate(lines, start=line_offset):
         padding = line[: len(line) - len(line.lstrip())]
         is_voice_member = is_voice and line.startswith("- ")
         text = escape_text(line[2:] if is_voice_member else line.lstrip(), len(line))
         if not text:
             blocks.append("")
+            continue
+        if index in overview_headings:
+            blocks.append(f"**{text}**")
+            first = False
             continue
         if line == "在线玩家:" and (not first or player_list_continuation):
             in_player_list = True
@@ -110,20 +116,25 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
     start = 0
     player_list_start = content.find("\n在线玩家:\n")
     lines = content.splitlines()
-    is_overview = _is_overview_content(lines)
+    # A page can end between a server name and its player count.
+    overview_headings = _overview_headings(lines)
+    line_offset = 0
     is_voice = _is_voice_content(lines)
+
+    def format_page(plain: str) -> str:
+        return markdown_text(
+            plain,
+            player_list_continuation=0 <= player_list_start < start,
+            overview_headings=overview_headings,
+            line_offset=line_offset,
+            voice_list_continuation=is_voice and start > 0,
+        )
+
     while start < len(content):
-        player_list_continuation = 0 <= player_list_start < start
-        voice_list_continuation = is_voice and start > 0
         lower, upper = 0, min(len(content) - start, max_bytes)
         while lower < upper:
             middle = (lower + upper + 1) // 2
-            formatted = markdown_text(
-                content[start : start + middle],
-                player_list_continuation=player_list_continuation,
-                overview_continuation=is_overview,
-                voice_list_continuation=voice_list_continuation,
-            )
+            formatted = format_page(content[start : start + middle])
             if len(formatted.encode("utf-8")) <= max_bytes:
                 lower = middle
             else:
@@ -136,14 +147,10 @@ def markdown_text_pages(content: str, *, max_bytes: int = 3200) -> list[tuple[st
             if boundary >= start + lower // 2:
                 end = boundary + 1
         plain = content[start:end]
-        formatted = markdown_text(
-            plain,
-            player_list_continuation=player_list_continuation,
-            overview_continuation=is_overview,
-            voice_list_continuation=voice_list_continuation,
-        )
+        formatted = format_page(plain)
         if formatted.strip():
             pages.append((formatted, plain))
+        line_offset += plain.count("\n")
         start = end
     return pages
 

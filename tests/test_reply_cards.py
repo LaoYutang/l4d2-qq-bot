@@ -67,7 +67,8 @@ def test_overview_player_count_and_map_are_compact_list_items():
 
 
 @pytest.mark.parametrize("show_header", [True, False])
-def test_overview_details_keep_list_format_and_order_across_pages(show_header):
+@pytest.mark.parametrize("show_label", [True, False])
+def test_overview_details_keep_list_format_and_order_across_pages(show_header, show_label):
     statuses = [
         replace(
             sample_statuses()[0],
@@ -77,11 +78,12 @@ def test_overview_details_keep_list_format_and_order_across_pages(show_header):
         )
         for index in range(1, 33)
     ]
-    card = overview_card(statuses, show_header=show_header)
+    card = overview_card(statuses, show_header=show_header, show_server_label=show_label)
     pages = markdown_text_pages(card.content)
     assert 1 < len(pages) <= 5
     assert "".join(plain for _, plain in pages) == card.content
     assert sum(line.startswith("- ") for content, _ in pages for line in content.splitlines()) == 64
+    assert sum(content.count("**") for content, _ in pages) == 64
     assert all(not content.startswith("# ") for content, _ in pages[1:])
     assert all(len(content.encode("utf-8")) <= 3200 for content, _ in pages)
     assert [line for content, _ in pages for line in visible_lines(content)] == [
@@ -100,20 +102,64 @@ def test_hidden_overview_header_only_removes_summary_even_with_offline_first():
     assert "- 👥 0/8   🎧2\n- &#91;旅馆&#93;\\*" in markdown_card(hidden)
 
 
+def test_unlabelled_title_keeps_its_own_brackets_and_style_at_page_boundary():
+    status = replace(sample_statuses()[0], server_name="人数: [实服]*", map_name="旅馆")
+    card = overview_card([status], show_header=False, show_server_label=False)
+    heading = r"**人数: &#91;实服&#93;\***"
+    details = "- 👥 3/8\n- 旅馆"
+    assert markdown_card(card) == f"{heading}\n\n{details}"
+    pages = markdown_text_pages(card.content, max_bytes=len(heading.encode()))
+    assert [body for body, _ in pages] == [heading, details]
+
+
+@pytest.mark.parametrize("name", ["", "\t\u200b", "\u2800\u3164\ufe0f", "\ufffd" * 30 + "服"])
+def test_overview_keeps_label_without_a_recognizable_server_name(name):
+    status = replace(sample_statuses()[0], server_name=name)
+    card = overview_card([status], show_header=False, show_server_label=False)
+    assert card.content.startswith("[合作服]")
+    assert markdown_card(card).startswith("**&#91;合作服&#93;")
+
+
+def test_overview_unicode_separators_do_not_shift_headings_across_pages():
+    status = replace(sample_statuses()[0], server_name="A\u2028B", map_name="Map\u2029A")
+    card = overview_card(
+        [status, replace(status, server_name="🎮")], show_header=False, show_server_label=False
+    )
+    pages = markdown_text_pages(card.content, max_bytes=34)
+    assert len(pages) > 1
+    assert [line for body, _ in pages for line in body.splitlines() if line] == [
+        "**A B**",
+        "- 👥 3/8",
+        "- Map A",
+        "**🎮**",
+        "- 👥 3/8",
+        "- Map A",
+    ]
+
+
 @pytest.mark.parametrize("mode", ["image", "markdown"])
-async def test_hidden_overview_header_in_png_and_plain_text_fallback(mode):
+@pytest.mark.parametrize("show_label", [True, False])
+async def test_overview_switches_in_png_and_plain_text_fallback(mode, show_label):
     client = AsyncMock()
     config = sample_config()
-    config.groups[0].show_overview_header = False
+    group = config.groups[0]
+    group.show_overview_header = False
+    group.show_overview_server_label = show_label
     settings = Settings(_env_file=None, reply_format=mode, connect_buttons=False)
     renderer = CardRenderer()
     query = AsyncMock()
-    status = sample_statuses()[0]
-    query.query.return_value = status
+    online, offline, unnamed = sample_statuses()
+    statuses = [replace(online, server_name="合作战役"), offline, replace(unnamed, server_name="")]
+    group.servers = [ServerConfig(name=s.alias, address=s.address) for s in statuses]
+    query.query.side_effect = statuses
     app = BotApplication(client, config, settings, renderer, Mock(), query_service=query)
     message = replace(GroupMessage.from_payload(sample_event()), content="综合查询")
-    original = overview_card([status])
+    original = overview_card(statuses)
     body = original.content.split("\n", 3)[3]
+    if not show_label:
+        _, players, map_name, rest = body.split("\n", 3)
+        body = f"合作战役\n {players.lstrip()}\n {map_name.lstrip()}\n{rest}"
+    assert "[对抗服] 离线或无法连接\n[三方图服]\n" in body
     try:
         if mode == "image":
             client.upload_png.return_value.file_info = "fixture-image"
@@ -129,7 +175,7 @@ async def test_hidden_overview_header_in_png_and_plain_text_fallback(mode):
         else:
             assert payload["msg_type"] == 0
             assert payload["content"].split("\n\n", 1)[1] == body
-        query.query.assert_awaited_once()
+        assert query.query.await_count == len(statuses)
     finally:
         await app.close()
 

@@ -105,6 +105,7 @@ class GroupConfig(ConfigModel):
     name: str = Field(default="", max_length=80)
     overview_aliases: list[str] = Field(default_factory=list, max_length=MAX_OVERVIEW_ALIASES)
     show_overview_header: bool = True
+    show_overview_server_label: bool = True
     direct_server_query: bool = False
     admin_openids: list[str] = Field(default_factory=list)
     admin_remarks: dict[str, Annotated[str, Field(max_length=80)]] = Field(default_factory=dict)

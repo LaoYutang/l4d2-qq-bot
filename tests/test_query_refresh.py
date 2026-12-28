@@ -380,18 +380,27 @@ async def test_inflight_duplicate_is_suppressed_even_after_two_seconds(monkeypat
         await app.close()
 
 
+@pytest.mark.parametrize("show_label", [True, False])
 @pytest.mark.parametrize(
     "count,show_header",
     [(0, True), (1, True), (3, True), (8, True), (9, True), (32, True), (32, False)],
 )
-async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(count, show_header):
+async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
+    count, show_header, show_label
+):
     config = sample_config()
     config.groups[0].show_overview_header = show_header
+    config.groups[0].show_overview_server_label = show_label
     config.groups[0].servers = [
         ServerConfig(name=f"{i + 1}服", address=f"203.0.113.{i + 1}:27015")
         for i in range(max(1, count))
     ]
-    status = replace(sample_statuses()[0], player_count=3 if count else 0, map_name="地图" * 10)
+    status = replace(
+        sample_statuses()[0],
+        server_name="周末合作战役服务器",
+        player_count=3 if count else 0,
+        map_name="地图" * 10,
+    )
     app, client, _ = application(config=config, status=status)
     try:
         await handle(app, client, "综合查询")
@@ -413,7 +422,8 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(co
         assert ("L4D2 服务器概览" in body) is show_header
         assert ("仅显示前 8 台" in body) is (count > 8)
         for server in config.groups[0].servers:
-            assert f"&#91;{server.name}&#93;" in body
+            assert (f"&#91;{server.name}&#93;" in body) is show_label
+        assert body.count(f"{status.server_name}**") == max(1, count)
         assert all(len(c.args[3]["markdown"]["content"].encode()) <= 3200 for c in calls)
     finally:
         await app.close()
@@ -421,6 +431,7 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(co
 
 async def test_overview_filters_empty_and_failed_servers_without_renumbering():
     config = sample_config()
+    config.groups[0].show_overview_server_label = False
     config.groups[0].servers = [
         ServerConfig(name=name, address=f"203.0.113.{i + 1}:27015")
         for i, name in enumerate(("5服", "3服", "9服", "12服"))
@@ -433,16 +444,59 @@ async def test_overview_filters_empty_and_failed_servers_without_renumbering():
             address=address,
             alias=alias,
             online=alias != "3服",
+            server_name=" \t\u200b" if alias == "12服" else f"战役{alias}",
             player_count=0 if alias == "9服" else 3,
         )
 
     query.query.side_effect = result
     try:
         await handle(app, client, "综合查询")
-        assert [
-            (b["render_data"]["label"], b["action"]["data"])
-            for b in controls(client.send_group.await_args.args[3])
-        ] == [("查询5服", "查询 5服"), ("查询12服", "查询 12服"), ("再次查询", "综合查询")]
+        payload = client.send_group.await_args.args[3]
+        body = payload["markdown"]["content"]
+        assert [line for line in body.splitlines() if line.startswith("**")] == [
+            "**战役5服**",
+            "**&#91;3服&#93; 离线或无法连接**",
+            "**战役9服**",
+            "**&#91;12服&#93;**",
+        ]
+        assert "- 👥 0/8\n- 死亡中心 · 旅馆" in body
+        assert [(b["render_data"]["label"], b["action"]["data"]) for b in controls(payload)] == [
+            ("查询5服", "查询 5服"),
+            ("查询12服", "查询 12服"),
+            ("再次查询", "综合查询"),
+        ]
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("text", ["综合查询", "查服", "查询1服", "1服", "服务器列表"])
+async def test_overview_server_label_is_scoped_to_group_and_command(text):
+    config = sample_config()
+    group = config.groups[0]
+    group.overview_aliases = ["查服"]
+    group.direct_server_query = True
+    config.groups.append(
+        group.model_copy(
+            update={"group_openid": "OTHER_GROUP", "show_overview_server_label": False}
+        )
+    )
+    status = replace(sample_statuses()[0], server_name="合作战役")
+    app, client, _ = application(config=config, status=status)
+    app.start()
+    try:
+        for target in config.groups:
+            assert app.offer_event(event(text, "same-id", group=target.group_openid))
+            await asyncio.wait_for(app.queue.join(), 1)
+        original, hidden = [call.args[3] for call in client.send_group.await_args_list]
+        assert original["msg_type"] == hidden["msg_type"] == 2
+        if text in ("综合查询", "查服"):
+            prefix = "&#91;合作服&#93; "
+            body = original["markdown"]["content"]
+            assert f"**{prefix}{status.server_name}**" in body
+            assert hidden["markdown"]["content"] == body.replace(prefix, "")
+            assert hidden["keyboard"] == original["keyboard"]
+        else:
+            assert hidden == original
     finally:
         await app.close()
 

@@ -567,7 +567,11 @@ class BotApplication:
                 if len(label) > 10:
                     label = label[:9] + "…"
                 actions.append((label, text))
-            card = overview_card(statuses, show_header=group.show_overview_header)
+            card = overview_card(
+                statuses,
+                show_header=group.show_overview_header,
+                show_server_label=group.show_overview_server_label,
+            )
             if (
                 len(eligible) > OVERVIEW_QUERY_BUTTONS
                 and self.settings.reply_format == "markdown"

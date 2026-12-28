@@ -87,6 +87,7 @@ function createEmptyGroup() {
     name: "",
     overview_aliases: [],
     show_overview_header: true,
+    show_overview_server_label: true,
     direct_server_query: false,
     hh_room_id: "",
     admin_openids: [],
@@ -140,6 +141,7 @@ function normalizeConfig(rawConfig) {
       name: asText(group.name),
       overview_aliases: Array.isArray(group.overview_aliases) ? group.overview_aliases : [],
       show_overview_header: group.show_overview_header !== false,
+      show_overview_server_label: group.show_overview_server_label !== false,
       direct_server_query: group.direct_server_query === true,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
@@ -577,6 +579,17 @@ function createGroupCard(group, groupIndex) {
         </div>
         <div class="toggle-field field-wide">
           <div>
+            <label class="field-label" for="overview-server-label-${groupIndex}">显示综合查询服名标识</label>
+            <span class="field-hint" id="overview-server-label-hint-${groupIndex}">关闭后，成功获取服务器名称时省略“[1服]”等前缀。查询失败或未返回名称时仍显示。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="overview-server-label-${groupIndex}" data-field="show_overview_server_label" aria-describedby="overview-server-label-hint-${groupIndex}" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="toggle-field field-wide">
+          <div>
             <label class="field-label" for="direct-query-${groupIndex}">服名直接查询</label>
             <span class="field-hint" id="direct-query-hint-${groupIndex}">开启后，直接发送完整的服务器名称或别名即可查询，例如“1服”或“合作服”。</span>
           </div>
@@ -656,7 +669,7 @@ function createGroupCard(group, groupIndex) {
     group.overview_aliases = splitAliases(overviewAliasesInput.value);
     markDirty();
   });
-  for (const field of ["show_overview_header", "direct_server_query"]) {
+  for (const field of ["show_overview_header", "show_overview_server_label", "direct_server_query"]) {
     const input = details.querySelector(`input[data-field="${field}"]`);
     input.checked = group[field];
     input.dataset.path = `groups.${groupIndex}.${field}`;

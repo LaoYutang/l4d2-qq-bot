@@ -172,8 +172,27 @@ def truncate_width(text: str, width: int) -> str:
     return result + "..."
 
 
+def _overview_field(value: str) -> str:
+    # Unicode line/paragraph separators must not create extra rows in a server entry.
+    return " ".join(clean_text(value).splitlines())
+
+
+def _has_visible_name(name: str) -> bool:
+    # Invalid A2S bytes decode to U+FFFD. Blank glyphs and combining marks alone
+    # also leave the server unidentifiable, but punctuation and emoji are valid.
+    return any(
+        char not in "\ufffd\u2800\u115f\u1160\u3164\uffa0"
+        and unicodedata.category(char)[0] in "LNPS"
+        for char in name
+    )
+
+
 def overview_text(
-    statuses: list[ServerStatus], *, show_header: bool = True, demo: bool = False
+    statuses: list[ServerStatus],
+    *,
+    show_header: bool = True,
+    show_server_label: bool = True,
+    demo: bool = False,
 ) -> str:
     online = [s for s in statuses if s.online]
     lengths = [len(f"{s.player_count}/{s.max_players}") for s in online]
@@ -188,18 +207,23 @@ def overview_text(
             ]
         )
     for status in statuses:
-        prefix = f"[{clean_text(status.alias)}]"
+        prefix = f"[{_overview_field(status.alias)}]"
         if not status.online:
             lines.append(f"{prefix} 离线或无法连接")
             continue
+        server_name = _overview_field(status.server_name or "")
+        title = truncate_width(server_name, 20)
+        visible_name = title if title == server_name else title.removesuffix("...")
+        if not show_server_label and _has_visible_name(visible_name):
+            prefix = ""
         width = display_width(prefix)
         padding = "\u3000" * (width // 2) + " " * (width % 2) + " "
         players = f"{status.player_count}/{status.max_players}"
         voice = f"   🎧{status.voice_count}" if status.voice_count is not None else ""
-        name = clean_text(status.map_name or status.map_code).split("|")[0].strip()
+        name = _overview_field(status.map_name or status.map_code).split("|")[0].strip()
         lines.extend(
             [
-                f"{prefix} {truncate_width(clean_text(status.server_name), 20)}",
+                f"{prefix} {title}".strip(),
                 f"{padding}👥 {players}{' ' * ((player_width - len(players)) * 2)}{voice}",
                 f"{padding}{truncate_width(name, 40)}",
             ]
@@ -208,7 +232,11 @@ def overview_text(
 
 
 def overview_card(
-    statuses: list[ServerStatus], *, show_header: bool = True, demo: bool = False
+    statuses: list[ServerStatus],
+    *,
+    show_header: bool = True,
+    show_server_label: bool = True,
+    demo: bool = False,
 ) -> Card:
     visible = statuses[:8]
     label = "模拟数据 · " if demo else ""
@@ -249,7 +277,9 @@ def overview_card(
         subtitle=subtitle,
         sections=tuple(sections) or (CardSection("暂无服务器", ("请先配置本群服务器。",)),),
         footer=f"{label}在线统计采用服务器报告 · L4D2 QQ BOT",
-        content=overview_text(statuses, show_header=show_header, demo=demo),
+        content=overview_text(
+            statuses, show_header=show_header, show_server_label=show_server_label, demo=demo
+        ),
     )
 
 
