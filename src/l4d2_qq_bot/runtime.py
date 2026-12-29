@@ -14,7 +14,7 @@ from .config import AppConfig, Settings
 from .config_store import ConfigStore
 from .integrations.heybox import HeyboxVoiceClient
 from .integrations.http import ExternalHTTP
-from .integrations.maps import MapNameClient
+from .integrations.maps import MapNameClient, load_mission_names
 from .qq.client import QQClient
 from .qq.discovery import DiscoveryRecorder
 from .qq.gateway import QQGateway
@@ -25,14 +25,19 @@ from .web import create_web_app
 logger = logging.getLogger(__name__)
 
 
-def integrations(session: aiohttp.ClientSession, config: AppConfig, settings: Settings) -> dict:
+def integrations(
+    session: aiohttp.ClientSession,
+    config: AppConfig,
+    settings: Settings,
+    local_names: dict[str, str] | None = None,
+) -> dict:
     http = ExternalHTTP(
         session,
         timeout=config.integrations.timeout_seconds,
         concurrency=config.integrations.concurrency,
     )
     return {
-        "maps": MapNameClient(http, config.map_name_url),
+        "maps": MapNameClient(http, config.map_name_url, local_names=local_names),
         "voice": HeyboxVoiceClient(
             http,
             config.heybox_bot_id or settings.heybox_bot_id,
@@ -73,7 +78,9 @@ async def serve(
         if config is not None:
             if any(group.group_openid.startswith(("REPLACE_", "DEMO_")) for group in config.groups):
                 raise ValueError("请替换群占位值，或使用空 groups 启动后在群中发送“获取群ID”")
-            clients = integrations(external_session, config, settings)
+            path = config_path or settings.config_path
+            local_names = load_mission_names(path)
+            clients = integrations(external_session, config, settings, local_names)
             app = BotApplication(
                 client,
                 config,
@@ -84,11 +91,13 @@ async def serve(
                 **clients,
             )
             if settings.web_password.get_secret_value():
-                store = ConfigStore(config_path or settings.config_path)
+                store = ConfigStore(path)
                 await store.read()
 
                 def apply_config(updated):
-                    app.reconfigure(updated, **integrations(external_session, updated, settings))
+                    app.reconfigure(
+                        updated, **integrations(external_session, updated, settings, local_names)
+                    )
 
                 store.on_change = apply_config
                 web_runner = web.AppRunner(create_web_app(settings, store), access_log=None)

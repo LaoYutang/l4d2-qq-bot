@@ -10,6 +10,7 @@
 .env.*
 config.json
 config.*.local.json
+mission.json
 artifacts
 data
 logs

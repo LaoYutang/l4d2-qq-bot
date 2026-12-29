@@ -8,7 +8,56 @@ from l4d2_qq_bot.cards.views import voice_card
 from l4d2_qq_bot.integrations.cache import AsyncTTLCache
 from l4d2_qq_bot.integrations.heybox import HeyboxVoiceClient
 from l4d2_qq_bot.integrations.http import ExternalAPIError, ExternalHTTP
-from l4d2_qq_bot.integrations.maps import MapNameClient
+from l4d2_qq_bot.integrations.maps import MapNameClient, load_mission_names
+
+
+def test_missing_mission_file_is_optional(tmp_path, caplog):
+    assert load_mission_names(tmp_path / "config.json") == {}
+    assert not (tmp_path / "mission.json").exists()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("raw", [b'{"private":', b"[]", b"\xff", b"[" * 2000])
+def test_invalid_mission_file_is_ignored_without_rewriting_it(tmp_path, caplog, raw):
+    path = tmp_path / "mission.json"
+    path.write_bytes(raw)
+    assert load_mission_names(tmp_path / "config.json") == {}
+    assert path.read_bytes() == raw
+    assert "mission.json" in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize("base_url", ["", "https://maps.example.test"])
+async def test_local_missions_take_priority_and_only_misses_share_http_reads(
+    tmp_path, caplog, base_url
+):
+    path = tmp_path / "mission.json"
+    path.write_text(
+        '{"c1m1_hotel":"死亡中心|旅馆","c1m2_streets":"死亡中心|街道 [2/4]",'
+        '"c1m3_mall":"  ","empty":"","null":null,"number":1,"list":[]," ":"invalid"}',
+        encoding="utf-8-sig",
+    )
+    names = load_mission_names(tmp_path / "config.json")
+    assert names == {"c1m1_hotel": "死亡中心|旅馆", "c1m2_streets": "死亡中心|街道 [2/4]"}
+    assert "跳过 6 条" in caplog.text
+    http = AsyncMock()
+    http.read.return_value = "死亡中心|商场".encode()
+    maps = MapNameClient(http, base_url, local_names=names)
+    try:
+        assert await maps.name("c1m1_hotel") == "死亡中心|旅馆"
+        assert await maps.name("c1m2_streets") == "死亡中心|街道 [2/4]"
+        http.read.assert_not_awaited()
+        codes = ["c1m1_hotel", "c1m3_mall"] * 8
+        expected = "死亡中心|商场" if base_url else "c1m3_mall"
+        results = await asyncio.gather(*(maps.name(code) for code in codes))
+        assert results == ["死亡中心|旅馆", expected] * 8
+        assert await maps.name("c1m3_mall") == expected
+        if base_url:
+            http.read.assert_awaited_once()
+            assert http.read.await_args.args == ("GET", f"{base_url}/c1m3_mall")
+        else:
+            http.read.assert_not_awaited()
+    finally:
+        await maps.close()
 
 
 @pytest.mark.parametrize("map_name", ["死亡中心：旅馆", "[三方图] 返回学校"])

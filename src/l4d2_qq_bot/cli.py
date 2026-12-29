@@ -15,7 +15,7 @@ from .cards.renderer import CardRenderer
 from .cards.views import server_card
 from .config import AppConfig, Settings, load_config
 from .integrations.http import ExternalHTTP
-from .integrations.maps import MapNameClient
+from .integrations.maps import MapNameClient, load_mission_names
 from .qq.client import QQAPIError, QQTransportError
 from .qq.gateway import GatewayFatalError
 from .runtime import serve
@@ -60,6 +60,7 @@ async def local_query(args, settings: Settings):
                 concurrency=config.integrations.concurrency,
             ),
             config.map_name_url,
+            local_names=load_mission_names(path),
         )
         try:
             return await QueryCoordinator(QueryService(timeout=args.timeout), maps).address(

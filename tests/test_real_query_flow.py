@@ -1,16 +1,20 @@
 import asyncio
 import struct
+import sys
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 from aiohttp import web
 
+from l4d2_qq_bot import cli
 from l4d2_qq_bot.app import BotApplication
 from l4d2_qq_bot.cli import create_parser
 from l4d2_qq_bot.config import Settings
-from l4d2_qq_bot.demo import sample_config, sample_event
+from l4d2_qq_bot.demo import sample_config, sample_event, sample_statuses
 from l4d2_qq_bot.integrations.http import ExternalHTTP
 from l4d2_qq_bot.integrations.maps import MapNameClient
+from l4d2_qq_bot.qq.gateway import QQGateway
 from l4d2_qq_bot.qq.protocol import GroupMessage
 from l4d2_qq_bot.qq.replies import ReplySession
 from l4d2_qq_bot.services.query import QueryService
@@ -121,6 +125,86 @@ async def test_real_udp_player_timeout_retains_info(udp_server):
         status = await QueryService(timeout=0.1).query(address, allow_private=True)
     assert status.online and status.server_name == "真正的服务器(测试)"
     assert status.player_count == 2 and status.players is None
+
+
+async def test_query_uses_missions_beside_the_effective_config(tmp_path, udp_server, monkeypatch):
+    address, _ = await udp_server()
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("L4D2_CONFIG_PATH", str(data / "config.json"))
+    settings = Settings(_env_file=None)
+    (data / "mission.json").write_text('{"c1m1_hotel":"死亡中心|旅馆"}', encoding="utf-8")
+    (tmp_path / "mission.json").write_text('{"c1m1_hotel":"自定义旅馆"}', encoding="utf-8")
+    parser = create_parser()
+    args = ["query", address, "--allow-private"]
+    status = await cli.local_query(parser.parse_args(args), settings)
+    assert status.map_code == "c1m1_hotel" and status.map_name == "死亡中心|旅馆"
+    override = parser.parse_args([*args, "--config", str(tmp_path / "custom.json")])
+    assert (await cli.local_query(override, settings)).map_name == "自定义旅馆"
+
+
+def test_run_keeps_startup_missions_across_web_saves(tmp_path, monkeypatch, unused_tcp_port):
+    config = sample_config()
+    config.groups[0].group_openid = "fixture-group"
+    path = tmp_path / "config.json"
+    path.write_text(config.model_dump_json(), encoding="utf-8")
+    missions = tmp_path / "mission.json"
+    missions.write_text('{"c1m1_hotel":"死亡中心|旅馆 [1/4]"}', encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        app_id="fixture-app",
+        client_secret="fixture-secret",
+        config_path=tmp_path / "other" / "config.json",
+        discovery_path=tmp_path / "discovery.json",
+        web_password="fixture-password",
+        web_host="127.0.0.1",
+        web_port=unused_tcp_port,
+    )
+    monkeypatch.setattr(cli, "Settings", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["l4d2-qq-bot", "run", "--config", str(path)])
+    monkeypatch.setattr(QueryService, "query", AsyncMock(return_value=sample_statuses()[0]))
+    read = AsyncMock()
+    monkeypatch.setattr(ExternalHTTP, "read", read)
+
+    async def ask(gateway, command, member):
+        reply = asyncio.get_running_loop().create_future()
+
+        async def send_group(group, message, seq, payload):
+            reply.set_result(payload)
+
+        gateway.client.send_group = send_group
+        event = sample_event()
+        event["d"].update(content=command, group_openid="fixture-group", id=member)
+        event["d"]["author"]["member_openid"] = member
+        assert gateway.on_event(event)
+        payload = await asyncio.wait_for(reply, 3)
+        return payload["markdown"]["content"]
+
+    async def run(gateway):
+        missions.write_text('{"c1m1_hotel":"重启后生效"}', encoding="utf-8")
+        assert (await ask(gateway, "综合查询", "a")).endswith("- 死亡中心")
+        url = f"http://127.0.0.1:{unused_tcp_port}/api/config"
+        headers = {"X-Config-Password": "fixture-password"}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
+            async with session.get(url, headers=headers) as response:
+                data = await response.json()
+            data["config"]["groups"][0]["compact_overview"] = True
+            data["config"]["map_name_url"] = "https://maps.example.test"
+            async with session.post(url, headers=headers, json=data) as response:
+                assert response.status == 200
+        assert (await ask(gateway, "综合查询", "b")).endswith("👥 3/8 · 死亡中心")
+        full = r"> 地图: 死亡中心\|旅馆 &#91;1/4&#93;"
+        assert full in await ask(gateway, "查询1服", "c")
+        assert full in await ask(gateway, "connect 203.0.113.10:27015", "d")
+
+    async def restarted(gateway):
+        assert "> 地图: 重启后生效" in await ask(gateway, "查询1服", "e")
+
+    monkeypatch.setattr(QQGateway, "run", run)
+    assert cli.main() == 0
+    monkeypatch.setattr(QQGateway, "run", restarted)
+    assert cli.main() == 0
+    read.assert_not_awaited()
 
 
 def test_live_entrypoint_has_no_simulated_data_switch():

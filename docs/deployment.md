@@ -30,6 +30,8 @@ Compose 使用镜像默认的 root 用户、只读根文件系统和可写 bot-d
 
 使用单实例，将可写持久化存储挂载到 `/app/data`，保留 `L4D2_CONFIG_PATH=/app/data/config.json`。无需通过平台的“配置文件”功能创建 config.json，首次保存时程序会自动创建。
 
+如需[自定义战役名称](../README.md#自定义战役名称可选)，将 `mission.json` 放在同一持久化目录 `/app/data/mission.json`，无需额外挂载。机器人不会创建或改写该文件，更新后需重启才能生效。
+
 镜像默认以 root（UID / GID `0:0`）运行，兼容平台创建的 root 所有存储卷，无需编辑 Pod YAML 设置用户或 fsGroup。挂载方式见 [Sealos 持久化存储文档](https://sealos.io/docs/guides/app-deploy/persistent-volume/)。
 
 旧镜像以 UID 10001 运行，遇到 root 所有且其他用户不可写的存储卷时会保存失败。需要使用包含此修复的新发布镜像，在 Sealos 更新镜像版本并重新部署，保留现有 `/app/data` 挂载即可。
