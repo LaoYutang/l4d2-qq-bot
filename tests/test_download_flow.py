@@ -23,6 +23,8 @@ from l4d2_qq_bot.services.management import ManagementService
 SHARE = "https://qfile.qq.com/q/fixture"
 MAP = "测试 战役.vpk"
 PACK = "资料包.zip"
+FLASH_MAP = "M16 AR15.vpk"
+REDIRECT = "https://cdn.example/private?ticket=rotated"
 POLL_INTERVAL = 0.05
 
 
@@ -284,7 +286,7 @@ async def test_first_post_add_list_can_already_contain_the_finished_task(downloa
 )
 async def test_short_lived_flash_tasks_on_second_server(download_flow, monkeypatch, caplog, case):
     flow = download_flow
-    name = "M16 AR15.vpk"
+    name = FLASH_MAP
     flow.files[0]["filename"] = name
     # Scale panel seconds down 10x. A task visible on the first retry can disappear
     # before the usual 5-second refresh. Start the clock at the first post-add read.
@@ -343,6 +345,65 @@ async def test_short_lived_flash_tasks_on_second_server(download_flow, monkeypat
         flow.tasks[0]["id"],
     ]:
         assert value not in output
+
+
+@pytest.mark.parametrize(
+    ("initial", "changes", "expected"),
+    [
+        ("", {"filename": "renamed.vpk", "url": REDIRECT, "status": 2}, "下载并导入成功"),
+        ("", {"filename": "renamed.zip", "url": REDIRECT, "status": 3}, "失败或已取消"),
+        (FLASH_MAP, {"filename": "M16+AR15.vpk", "status": 2}, "下载并导入成功"),
+        (FLASH_MAP, {"filename": "M16%20AR15.7z", "url": REDIRECT, "status": 3}, "失败或已取消"),
+        (FLASH_MAP, {"url": REDIRECT, "status": 2}, "下载并导入成功"),
+        ("", {"id": "replacement", "filename": FLASH_MAP, "status": 2}, "结果未知"),
+    ],
+    ids=["late-name-success", "late-name-failure", "encoded", "archive", "redirect", "new-id"],
+)
+async def test_bound_task_follows_id_and_preserves_original_name(
+    download_flow, caplog, initial, changes, expected
+):
+    flow = download_flow
+    flow.files[0]["filename"] = FLASH_MAP
+    row = {"id": "opaque-task_42", "filename": initial, "progress": 0}
+    flow.panel.snapshot = lambda tasks: [{**task, **row} for task in tasks]
+    assert "2服" in await flow.send(SHARE)
+    assert FLASH_MAP in await flow.send("2")
+    assert "已提交" in await flow.send("1")
+    selection_id = flow.replies[2][1]["msg_id"]
+    progress = await flow.send("下载进度")
+    assert FLASH_MAP in progress and "下载中" in progress and "0%" in progress
+
+    if "id" in changes:
+        # Neither a malformed list nor a subsequent valid namesake can replace the bound ID.
+        row.update(changes, id="invalid id", progress=100)
+        invalid = await flow.send("下载进度 2服")
+        assert "结果未知" in invalid and "下载并导入成功" not in invalid
+    row.update(changes, progress=100)
+    await asyncio.wait_for(flow.summary.wait(), 3)
+    ((group, body),) = [(g, b) for g, b in flow.replies if b["msg_seq"] > 1]
+    assert (group, body["msg_id"], body["msg_seq"]) == ("first", selection_id, 2)
+    command = f"下载进度 2服 {FLASH_MAP}"
+    for result in (
+        body["content"],
+        await flow.send(command),
+        await flow.send(command, member="admin"),
+    ):
+        assert "2服" in result and FLASH_MAP in result and expected in result
+    assert FLASH_MAP not in await flow.send(command, member="peer")
+    assert FLASH_MAP not in await flow.send(command, member="admin", group="second")
+    assert [value for action, value in flow.calls if action == "add"] == [FLASH_MAP]
+    output = str(flow.replies) + caplog.text
+    hidden = [
+        "opaque-task_42",
+        "invalid id",
+        "replacement",
+        "files.example",
+        "cdn.example",
+        "fixture-panel-token",
+    ]
+    if row["filename"] != FLASH_MAP:
+        hidden.append(row["filename"])
+    assert all(value not in output for value in hidden)
 
 
 async def test_snapshot_failure_keeps_one_submission_and_does_not_guess_later(download_flow):

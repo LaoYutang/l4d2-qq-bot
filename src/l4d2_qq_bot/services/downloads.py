@@ -28,6 +28,7 @@ TRACK_SECONDS = 30 * 60
 HISTORY_SECONDS = 60 * 60
 MAX_BATCHES = 128
 AMBIGUOUS = "同名任务无法唯一确认"
+MISSING = "任务已从列表消失"
 
 
 def _panel_key(url: str) -> tuple:
@@ -57,7 +58,8 @@ class Download:
     def finished(self) -> bool:
         return self.last is not None and self.last.status in (2, 3)
 
-    def _matches_identity(self, task: DownloadTask) -> bool:
+    def _matches_candidate(self, task: DownloadTask) -> bool:
+        """Only for the first match. The panel can rewrite metadata after binding."""
         if task.invalid_url or (task.url_digest and task.url_digest != self.digest):
             return False
         if task.filename == self.filename:
@@ -72,6 +74,27 @@ class Download:
             not self.filename.endswith(".vpk") and task.filename == self.filename + ".vpk"
         )
 
+    def _metadata(self, task: DownloadTask) -> tuple[str, str]:
+        # Keep log fields categorical even when the panel returns sensitive values.
+        name = "原名" if task.filename == self.filename else "改写" if task.filename else "空"
+        if task.invalid_url:
+            return name, "无效"
+        if not task.url_digest:
+            return name, "缺失"
+        return name, "原值" if task.url_digest == self.digest else "变化"
+
+    def _record(self, task: DownloadTask) -> None:
+        previous = self.last
+        metadata = self._metadata(task)
+        if not previous or previous.status != task.status or self._metadata(previous) != metadata:
+            logger.info(
+                "闪传任务跟踪 状态=%s→%d 文件名=%s 链接=%s",
+                previous.status if previous else "关联",
+                task.status,
+                *metadata,
+            )
+        self.last, self.unknown = task, ""
+
     def update(
         self,
         tasks: dict[str, DownloadTask],
@@ -83,15 +106,25 @@ class Download:
         if self.finished:
             return
         if self.last:
-            # Never rebind after a cleanup, even if another task has the same name.
+            # The UUID pins a continuously visible task even when the panel fills
+            # in a sanitized filename, renames a VPK or changes a signed link.
             current = tasks.get(self.last.uuid)
             if current is None:
-                self.unknown = "任务已不在列表中"
+                if self.unknown != MISSING:
+                    logger.info("闪传任务跟踪 任务消失 上次状态=%d", self.last.status)
+                self.unknown = MISSING
                 return
-            if not self._matches_identity(current):
-                self.unknown = "任务文件名或链接不一致"
+            # A valid snapshot that omitted this ID broke continuity. Manual
+            # recovery must corroborate it against the last known metadata.
+            if self.unknown == MISSING and (
+                current.filename != (self.last.filename or self.filename)
+                or self.last.invalid_url
+                or current.invalid_url
+                or current.url_digest != self.last.url_digest
+            ):
+                logger.info("闪传任务跟踪 任务消失后信息不符，保留上次状态")
                 return
-            self.last, self.unknown = current, ""
+            self._record(current)
             return
         if self.unknown:
             return
@@ -104,7 +137,7 @@ class Download:
                 self.unknown = "同一链接对应多个新增任务"
                 return
             match = links[0]
-            if not self._matches_identity(match):
+            if not self._matches_candidate(match):
                 self.mismatch = "文件名未确认"
                 return
         else:
@@ -122,7 +155,7 @@ class Download:
         if match.uuid in claimed:
             self.unknown = AMBIGUOUS
             return
-        self.last = match
+        self._record(match)
         claimed.add(match.uuid)
 
 

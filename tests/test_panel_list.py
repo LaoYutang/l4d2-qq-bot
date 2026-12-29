@@ -69,6 +69,7 @@ async def test_panel_list_uses_existing_auth_and_keeps_only_task_data(local_serv
         {"items": []},
         [TASK, None],
         [TASK, TASK],
+        [{**TASK, "uuid": "different-id"}],
         [TASK, {"filename": "a.zip", "status": 1}],
         [TASK, {"id": "other", "status": 1}],
         [{**TASK, "id": ""}],

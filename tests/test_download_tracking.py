@@ -1,6 +1,7 @@
 """Task ownership, UUID pinning and lifecycle, without a live panel or QQ."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -428,12 +429,64 @@ async def test_no_name_only_match_for_changed_or_invalid_link(tracker, group, di
     assert "成功" in report and batch.files[0].last.uuid == "ours"
 
 
-async def test_blank_name_pending_then_changed_url_cannot_report_success(tracker, group):
+async def test_bound_id_survives_metadata_changes_without_logging_values(tracker, group, caplog):
+    caplog.set_level(logging.INFO, logger=downloads.__name__)
     batch = await prepare(tracker, group)
-    await follow(tracker, batch, [task("ours", 1, "", url=URL)])
-    tracker.http.json.return_value = [task("ours", 2, url=URL + "-other")]
+    reply = await follow(tracker, batch, [task("private-id", 1, "", url=URL, progress=0)])
+    changed = task("private-id", 1, "private-name.rar", url=URL + "-other", progress=100)
+    tracker.http.json.return_value = [changed]
+    assert "等待处理结果" in await tracker.progress(group, "user", None, NAME)
+    reply.try_summary.assert_not_called()
+    tracker.http.json.return_value = [{**changed, "status": 2, "message": "private-message"}]
+    report = await tracker.progress(group, "user", None, NAME)
+    assert NAME in report and "导入成功" in report
+    reply.try_summary.assert_awaited_once()
+    assert "文件名=改写" in caplog.text and "链接=变化" in caplog.text
+    assert NAME not in caplog.text
+    for value in ("private-", "files.example", "signature", "fixture", "shared"):
+        assert value not in report + caplog.text
+
+
+@pytest.mark.parametrize("change", ["name", "url", "both"])
+async def test_reappearing_id_with_conflicting_metadata_stays_unknown(tracker, group, change):
+    batch = await prepare(tracker, group)
+    reply = await follow(tracker, batch, [task(url=URL, progress=23)])
+    tracker.http.json.return_value = []
+    assert "结果未知" in await tracker.progress(group, "user", None, "")
+    name = NAME if change == "url" else "private-new.vpk"
+    url = URL if change == "name" else URL + "-different"
+    tracker.http.json.return_value = [task(status=2, name=name, url=url)]
     report = await tracker.progress(group, "user", None, "")
-    assert "结果未知" in report and "成功" not in report and "files.example" not in report
+    assert "结果未知" in report and "23%" in report and "成功" not in report
+    reply.try_summary.assert_awaited_once()
+
+
+async def test_invalid_snapshot_does_not_break_id_continuity_or_infer_success(tracker, group):
+    batch = await prepare(tracker, group)
+    reply = await follow(tracker, batch, [task(url=URL, progress=8)])
+    for rows in ([task(status=2), task(status=3)], [task("", 2)], [task(status=4)]):
+        tracker.http.json.return_value = rows
+        report = await tracker.progress(group, "user", None, "")
+        assert "暂时无法读取" in report and "8%" in report and "成功" not in report
+    reply.try_summary.assert_not_called()
+    tracker.http.json.return_value = [task(status=3, name="private.7z", message="下载已取消")]
+    assert "已取消" in await tracker.progress(group, "user", None, "")
+    reply.try_summary.assert_awaited_once()
+
+
+async def test_same_name_tasks_follow_ids_despite_swapped_urls_and_panel_retry(tracker, group):
+    batch = await prepare(tracker, group, NAME, NAME)
+    reply = await follow(tracker, batch, [task("a", url=URL), task("b", url=URL + "1")])
+    tracker.http.json.return_value = [
+        task("b", 2, "converted.zip", url=URL),
+        task("a", 3, "converted.zip", url=URL + "1", import_rejection={"reason": "private"}),
+    ]
+    report = await tracker.progress(group, "user", None, NAME)
+    assert [item.last.uuid for item in batch.files] == ["a", "b"]
+    assert report.index("导入被拒绝") < report.index("下载并导入成功")
+    tracker.http.json.return_value = [task("a", 2, url=URL), task("b", 0, url=URL + "1")]
+    assert await tracker.progress(group, "user", None, NAME) == report
+    reply.try_summary.assert_awaited_once()
 
 
 async def test_early_failure_without_filename_only_uses_unique_original_link(tracker, group):

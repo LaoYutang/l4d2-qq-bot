@@ -61,6 +61,7 @@ def _task_snapshot(data: object) -> dict[str, DownloadTask]:
         if (
             not isinstance(uuid, str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid)
+            or ("uuid" in row and row["uuid"] != uuid)
             or uuid in tasks
             or not isinstance(filename, str)
             # The panel assigns filename after the download response arrives.
