@@ -1,7 +1,9 @@
 """Upstream panel_client API and selection rules, without AstrBot or response-body logs."""
 
+import hashlib
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 import aiohttp
@@ -12,6 +14,84 @@ from .http import ExternalAPIError, ExternalHTTP, public_link
 
 class PanelError(ValueError):
     pass
+
+
+def download_url_digest(value: object) -> bytes:
+    """Compare the exact submitted URL without retaining signed links in the tracker."""
+    url = public_link(value)
+    if not url:
+        return b""
+    try:
+        return hashlib.sha256(url.encode()).digest()
+    except UnicodeEncodeError:
+        return b""
+
+
+def _metric(value: object, maximum: int) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= maximum:
+        return float(value)
+    return None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DownloadTask:
+    uuid: str
+    filename: str
+    status: int
+    url_digest: bytes = b""
+    progress: float | None = None
+    speed: float | None = None
+    total_size: int | None = None
+    import_rejected: bool = False
+    cancelled: bool = False
+
+
+def _task_snapshot(data: object) -> dict[str, DownloadTask]:
+    # Skipping a malformed entry in the baseline could make an old task appear new.
+    if not isinstance(data, list):
+        raise PanelError("面板任务列表格式异常")
+    tasks = {}
+    for row in data:
+        if not isinstance(row, dict):
+            raise PanelError("面板任务列表格式异常")
+        uuid = row.get("id", row.get("uuid"))
+        filename = row.get("filename")
+        status = row.get("status")
+        if (
+            not isinstance(uuid, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid)
+            or uuid in tasks
+            or not isinstance(filename, str)
+            or not filename.strip()
+            or type(status) is not int
+            or status not in (0, 1, 2, 3)
+        ):
+            raise PanelError("面板任务列表格式异常")
+        size = row.get("totalSize")
+        # Only recognize explicit cancellation labels. The raw message can contain
+        # signed download links, file paths or other private diagnostic details.
+        message = row.get("message")
+        tasks[uuid] = DownloadTask(
+            uuid=uuid,
+            filename=filename,
+            status=status,
+            url_digest=download_url_digest(row.get("url")),
+            progress=_metric(row.get("progress"), 100),
+            speed=_metric(row.get("downloadSpeed"), 2**63 - 1),
+            total_size=size if type(size) is int and 0 < size < 2**63 else None,
+            import_rejected=bool(row.get("import_rejection")),
+            cancelled=status == 3
+            and isinstance(message, str)
+            and message.strip()
+            in {
+                "已取消",
+                "任务已取消",
+                "下载已取消",
+                "下载任务已取消",
+                "用户取消下载",
+            },
+        )
+    return tasks
 
 
 def selection(text: str, count: int, *, multiple: bool = True) -> list[int]:
@@ -88,6 +168,19 @@ class PanelClient:
         if not isinstance(items, list) or len(items) > 100:
             raise PanelError("面板返回的数据格式异常（缺少文件列表或文件过多）")
         return supported_items([item for item in items if isinstance(item, dict)])
+
+    async def list_tasks(self) -> dict[str, DownloadTask]:
+        try:
+            data = await self.http.json(
+                "POST",
+                self.base_url + "/download/list",
+                headers=self._headers,
+                timeout_seconds=3,
+                before_request=self._before_request,
+            )
+        except ExternalAPIError as exc:
+            raise PanelError(f"面板任务列表请求失败（{exc.reason}）") from None
+        return _task_snapshot(data)
 
     async def add(self, item: dict) -> None:
         form = aiohttp.FormData()

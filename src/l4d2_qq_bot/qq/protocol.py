@@ -3,6 +3,7 @@
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from enum import IntEnum
 from typing import Any
 
@@ -123,6 +124,17 @@ class GroupMention:
         return cls(identifiers, names, is_member)
 
 
+def _message_timestamp(value: object) -> float | None:
+    """QQ's RFC 3339 creation time, if available and timezone-aware."""
+    if not isinstance(value, str):
+        return None
+    try:
+        created = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return created.timestamp() if created.tzinfo is not None else None
+
+
 @dataclass(frozen=True, slots=True)
 class GroupMessage:
     message_id: str
@@ -130,6 +142,7 @@ class GroupMessage:
     member_openid: str
     content: str
     mentions: tuple[GroupMention, ...] = ()
+    timestamp: float | None = None
 
     def mentioned_member_openid(self, target: str) -> str | None:
         """Resolve one complete @ target without guessing from a bare name or QQ number."""
@@ -180,4 +193,4 @@ class GroupMessage:
             if isinstance(raw_mentions, list)
             else ()
         )
-        return cls(*fields, content, mentions)
+        return cls(*fields, content, mentions, _message_timestamp(data.get("timestamp")))

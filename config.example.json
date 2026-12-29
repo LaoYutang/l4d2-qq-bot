@@ -43,7 +43,9 @@
           "display_name": "",
           "aliases": ["对抗服"],
           "address": "127.0.0.1:27016",
-          "voice_connect_url": ""
+          "voice_connect_url": "",
+          "panel_url": "",
+          "panel_token": ""
         }
       ]
     }

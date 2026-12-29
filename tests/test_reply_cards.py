@@ -521,7 +521,11 @@ async def test_flash_choices_and_submission_result_are_plain_text(direct):
         assert bodies[0][1] == "1. 合作服"
         assert bodies[1][0].startswith("合作服 解析成功，共 1 个可下载文件")
         assert bodies[1][1].startswith("1. 地图.vpk")
-        assert bodies[2] == ["已提交 1 个下载任务：", "- 地图.vpk"]
+        assert bodies[2] == [
+            "已提交 1 个下载任务（合作服）",
+            "- 地图.vpk",
+            "有任务的下载进度无法确认，请查看面板任务列表。",
+        ]
         http.read.assert_awaited_once()
         assert "fixture-panel-token" not in str(bodies)
     finally:

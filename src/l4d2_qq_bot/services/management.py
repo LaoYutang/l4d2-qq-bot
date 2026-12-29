@@ -13,6 +13,7 @@ from ..integrations.panel import PanelClient, PanelError, file_size, selection
 from ..integrations.rcon import RCONClient
 from ..qq.protocol import GroupMessage
 from ..qq.replies import ReplySession
+from .downloads import DownloadTracker, bounded_text
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class PendingOperation:
 class ManagementService:
     def __init__(self, http: ExternalHTTP, rcon: RCONClient | None = None):
         self.http = http
+        self.downloads = DownloadTracker(http)
         self.rcon = rcon or RCONClient()
         self._sessions: dict[tuple[str, str], PendingOperation] = {}
         self._timeouts: set[asyncio.Task] = set()
@@ -50,19 +52,42 @@ class ManagementService:
     def has_session(self, message: GroupMessage) -> bool:
         return (message.group_openid, message.member_openid) in self._sessions
 
-    def cancel_all(self) -> None:
+    def reconfigure(self, groups: list[GroupConfig], http: ExternalHTTP) -> None:
+        self.http = http
+        self.downloads.reconfigure(groups, http)
         self._generation += 1
         for pending in self._sessions.values():
             if pending.timer:
                 pending.timer.cancel()
         self._sessions.clear()
 
+    def cancel_all(self) -> None:
+        self.reconfigure([], self.http)
+
     async def close(self) -> None:
         self.cancel_all()
+        await self.downloads.close()
         for task in self._timeouts:
             task.cancel()
         await asyncio.gather(*self._timeouts, return_exceptions=True)
         self._timeouts.clear()
+
+    async def progress(
+        self,
+        group: GroupConfig,
+        message: GroupMessage,
+        reply: ReplySession,
+        server: ServerConfig | None,
+        filename: str,
+    ) -> None:
+        if not _can_flash_transfer(group, message):
+            await reply.text(FLASH_DENIED)
+            return
+        generation = self._generation
+        text = await self.downloads.progress(group, message.member_openid, server, filename)
+        if generation != self._generation or not _can_flash_transfer(group, message):
+            text = "配置已变更，请重新查询。"
+        await reply.text(text)
 
     def _pop(self, message: GroupMessage) -> PendingOperation | None:
         pending = self._sessions.pop((message.group_openid, message.member_openid), None)
@@ -273,25 +298,48 @@ class ManagementService:
                 )
                 return
             indices = selection(text, len(pending.items))
-            results = []
+            items = [pending.items[i] for i in indices]
             deadline = asyncio.get_running_loop().time() + timeout_seconds
-            for index in indices:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    results.append((pending.items[index]["filename"], False, "处理超时，未提交"))
-                    continue
-                item = pending.items[index]
-                try:
-                    check_access()
-                    async with asyncio.timeout(remaining):
-                        await panel.add(item)
-                    results.append((item["filename"], True, ""))
-                except TimeoutError:
-                    results.append((item["filename"], False, "提交状态未确认，请检查面板任务列表"))
-                except PanelError as exc:
-                    results.append((item["filename"], False, str(exc)))
-            self._audit(message, "download", all(ok for _, ok, _ in results))
-            await reply.text(format_transfer_result(results))
+            batch = None
+            if timeout_seconds > 0:
+                batch = await self.downloads.prepare(
+                    panel, group, server, message.member_openid, items, timeout_seconds
+                )
+            results = []
+            acknowledged = False
+            try:
+                for index, item in enumerate(items):
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        results.append((item["filename"], False, "处理超时，未提交"))
+                        continue
+                    try:
+                        check_access()
+                        async with asyncio.timeout(remaining):
+                            await panel.add(item)
+                        results.append((item["filename"], True, ""))
+                        if batch:
+                            self.downloads.accepted(batch, index)
+                    except TimeoutError:
+                        results.append(
+                            (item["filename"], False, "提交状态未确认，请检查面板任务列表")
+                        )
+                    except PanelError as exc:
+                        results.append((item["filename"], False, str(exc)))
+                self._audit(message, "download", all(ok for _, ok, _ in results))
+                hint = ""
+                if any(ok for _, ok, _ in results):
+                    if not batch or generation != self._generation:
+                        hint = "本批无法跟踪下载进度，请查看面板任务列表。"
+                    elif any(f.unknown or f.conflicted for f in batch.files):
+                        hint = "有任务的下载进度无法确认，请查看面板任务列表。"
+                    else:
+                        hint = "发送「下载进度」查看状态。"
+                await reply.text(format_transfer_result(results, hint, server.name))
+                acknowledged = True
+            finally:
+                if batch:
+                    self.downloads.finish(batch, reply if acknowledged else None)
         except ValueError as exc:
             await reply.text(str(exc))
 
@@ -307,16 +355,28 @@ class ManagementService:
         )
 
 
-def format_transfer_result(results: list[tuple[str, bool, str]]) -> str:
+def format_transfer_result(
+    results: list[tuple[str, bool, str]], hint: str = "", server_name: str = ""
+) -> str:
     added = [name for name, ok, _ in results if ok]
     failed = [(name, error) for name, ok, error in results if not ok]
+    target = f"（{clean_text(server_name, 80)}）" if server_name else ""
     lines = []
     if added:
-        lines.append(f"已提交 {len(added)} 个下载任务：")
+        lines.append(f"已提交 {len(added)} 个下载任务{target}")
         lines.extend(f"- {clean_text(name, 40)}" for name in added)
     if failed:
         if lines:
             lines.append("")
-        lines.append(f"提交失败 {len(failed)} 个：")
+        lines.append(f"提交失败 {len(failed)} 个{target if not added else ''}")
         lines.extend(f"- {clean_text(name, 40)}：{error}" for name, error in failed)
-    return "\n".join(lines) or "没有提交任何下载任务。"
+    if hint:
+        lines.append(hint)
+    if not lines:
+        return "没有提交任何下载任务。"
+    suffix = f"… 已提交 {len(added)} 个，提交失败或未确认 {len(failed)} 个。"
+    if failed:
+        suffix += "请核对面板任务列表。"
+    if hint:
+        suffix += f"\n{hint}"
+    return bounded_text(lines, suffix)

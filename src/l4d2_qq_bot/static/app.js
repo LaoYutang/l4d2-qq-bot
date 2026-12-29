@@ -619,7 +619,7 @@ function createGroupCard(group, groupIndex) {
         <div class="toggle-field field-wide">
           <div>
             <label class="field-label" for="flash-transfer-${groupIndex}">允许非管理员使用 QQ 闪传</label>
-            <span class="field-hint" id="flash-transfer-hint-${groupIndex}">默认仅管理员可用。开启后，本群普通成员也可提交地图下载任务。“设置”和“重启”仍仅限管理员。</span>
+            <span class="field-hint" id="flash-transfer-hint-${groupIndex}">默认仅管理员可用。开启后，本群普通成员也可提交地图下载任务，并用“下载进度”查询自己的任务。“设置”和“重启”仍仅限管理员。</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="flash-transfer-${groupIndex}" data-field="allow_non_admin_flash_transfer" aria-describedby="flash-transfer-hint-${groupIndex}" />
@@ -888,7 +888,7 @@ function createServerCard(server, groupIndex, serverIndex) {
       </label>
       <label class="field">
         <span class="field-label">面板地址</span>
-        <span class="field-hint">L4D2 面板地址，用于闪传链接上传地图，可留空</span>
+        <span class="field-hint">L4D2 面板地址，用于闪传地图下载和进度查询，可留空</span>
         <input type="text" data-field="panel_url" autocomplete="off" placeholder="http://1.2.3.4:27020" />
       </label>
       <label class="field">

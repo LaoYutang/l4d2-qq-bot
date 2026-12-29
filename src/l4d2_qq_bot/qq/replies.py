@@ -1,6 +1,8 @@
 """Passive replies with a per-message sequence and a five-message budget."""
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 from ..domain import CardLink
@@ -15,6 +17,9 @@ URL_REJECTIONS = {"304003", "40054010"}
 BUTTONS_PER_ROW = 2
 MAX_LINK_BUTTONS = 5 * BUTTONS_PER_ROW
 TEXT_MESSAGE_MAX_BYTES = 3500
+MAX_PASSIVE_REPLIES = 5
+GROUP_REPLY_WINDOW_SECONDS = 5 * 60
+SUMMARY_SEND_MARGIN_SECONDS = 5
 
 
 def split_text(text: str, max_bytes: int = TEXT_MESSAGE_MAX_BYTES) -> list[str]:
@@ -110,22 +115,55 @@ def query_keyboard(
 
 
 class ReplySession:
-    def __init__(self, client: QQClient, message: GroupMessage):
+    def __init__(self, client: QQClient, message: GroupMessage, *, queued_seconds: float = 0):
         self.client = client
         self.message = message
         self.sequence = 0
         self.sent_count = 0
         self._markdown_available = True
         self._keyboard_available = True
+        self._summary_attempted = False
+        # A delayed gateway event can shorten the window, never extend it past local receipt.
+        now = time.monotonic()
+        start = now - max(0.0, queued_seconds)
+        if message.timestamp is not None:
+            start = min(start, now - (time.time() - message.timestamp))
+        self._reply_deadline = start + GROUP_REPLY_WINDOW_SECONDS
 
-    async def send(self, content: dict[str, Any]) -> None:
-        if self.sequence >= 5:
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() >= self._reply_deadline
+
+    async def send(self, content: dict[str, Any], *, retry: bool = True) -> None:
+        if self.sequence >= MAX_PASSIVE_REPLIES:
             raise ValueError("已达到本条群消息的回复上限")
+        remaining = self._reply_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("群消息被动回复已过期")
         self.sequence += 1
-        await self.client.send_group(
-            self.message.group_openid, self.message.message_id, self.sequence, content
-        )
+        args = (self.message.group_openid, self.message.message_id, self.sequence, content)
+        async with asyncio.timeout(remaining):
+            if retry:
+                await self.client.send_group(*args)
+            else:
+                await self.client.send_group(*args, retry=False)
         self.sent_count += 1
+
+    async def try_summary(self, text: str) -> bool:
+        """Attempt one delayed, single-message reply within the original group message budget."""
+        remaining = self._reply_deadline - time.monotonic()
+        if (
+            self._summary_attempted
+            or remaining <= SUMMARY_SEND_MARGIN_SECONDS
+            or self.sequence >= MAX_PASSIVE_REPLIES
+            or not text.strip()
+            or len(text.encode("utf-8")) > TEXT_MESSAGE_MAX_BYTES
+        ):
+            return False
+        # Claim the attempt before yielding. Even a transport timeout may mean QQ accepted it.
+        self._summary_attempted = True
+        await self.send({"msg_type": 0, "content": text}, retry=False)
+        return True
 
     async def text(self, text: str) -> None:
         """Send IDs, notices and operation feedback without Markdown styling."""
@@ -134,14 +172,14 @@ class ReplySession:
     async def _plain_text(self, text: str) -> None:
         """Bound ordinary text replies and share the passive message budget."""
         chunks = split_text(text)
-        if len(chunks) > 5 - self.sequence:
+        if len(chunks) > MAX_PASSIVE_REPLIES - self.sequence:
             raise ValueError("文字过长，请缩小查询范围或使用服务器列表页码")
         for chunk in chunks:
             await self.send({"msg_type": 0, "content": chunk})
 
     async def text_file(self, text: str) -> None:
         """Send one result file, or one short failure notice, without replaying the operation."""
-        if self.sequence >= 5:
+        if self.sequence >= MAX_PASSIVE_REPLIES:
             raise ValueError("已达到本条群消息的回复上限")
         stage = "上传"
         try:

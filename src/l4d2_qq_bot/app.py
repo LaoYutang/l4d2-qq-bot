@@ -17,6 +17,7 @@ from .commands import (
     CommandKind,
     match_rcon_target,
     match_server,
+    match_server_prefix,
     parse_command,
     server_query_command,
 )
@@ -228,8 +229,7 @@ class BotApplication:
             config, self.query_service, self.queries, maps, voice
         )
         if self.management:
-            self.management.cancel_all()
-            self.management.http = maps.http
+            self.management.reconfigure(config.groups, maps.http)
         if previous.users == 0:
             task = asyncio.create_task(previous.close())
             self._cleanup.add(task)
@@ -256,6 +256,8 @@ class BotApplication:
             target = server.address
         elif command.kind == CommandKind.CONNECT:
             target = command.argument
+        elif command.kind == CommandKind.DOWNLOAD_PROGRESS:
+            target = command.argument
         else:
             return None
         return message.group_openid, message.member_openid, command.kind.value, target
@@ -263,13 +265,12 @@ class BotApplication:
     async def _worker(self) -> None:
         while True:
             queued = await self.queue.get()
-            reply = ReplySession(self.client, queued.message)
+            queued_seconds = max(0.0, time.monotonic() - queued.received_at)
+            reply = ReplySession(self.client, queued.message, queued_seconds=queued_seconds)
             query_key = None
             try:
-                remaining = self.settings.command_timeout_seconds - (
-                    time.monotonic() - queued.received_at
-                )
-                if remaining <= 0:
+                remaining = self.settings.command_timeout_seconds - queued_seconds
+                if remaining <= 0 or reply.expired:
                     logger.warning("丢弃已超出处理时限的群命令")
                     continue
                 key = self._query_key(queued.message)
@@ -469,6 +470,13 @@ class BotApplication:
             return
         if command is None:
             return
+        if command.kind == CommandKind.DOWNLOAD_PROGRESS:
+            if self.management:
+                server, filename = match_server_prefix(group.servers, command.argument)
+                if command.argument and not server:
+                    return
+                await self.management.progress(group, message, reply, server, filename)
+            return
         if command.kind == CommandKind.USER_ID:
             member_openid = (
                 message.mentioned_member_openid(command.argument)
@@ -506,6 +514,7 @@ class BotApplication:
                                 "服务器列表 / 服务器列表 2",
                                 "connect IP:端口",
                                 "语音1服 / 查询1服语音 / 1服语音",
+                                "下载进度 / 下载进度 1服 文件名.vpk",
                                 "帮助",
                             ),
                         ),
@@ -521,6 +530,7 @@ class BotApplication:
                             "设置 服务器名 指令",
                             "重启 服务器名",
                             "QQ 闪传链接",
+                            "下载进度 / 下载进度 1服 文件名.vpk",
                             "获取群ID",
                             "获取用户ID / 获取用户ID @某人",
                         )

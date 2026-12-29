@@ -25,6 +25,7 @@ class CommandKind(StrEnum):
     RCON = "rcon"
     RESTART = "restart"
     FLASH = "flash"
+    DOWNLOAD_PROGRESS = "download_progress"
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,17 +44,25 @@ def command_text(content: str) -> str:
 def parse_command(content: str, group: GroupConfig | None = None) -> Command | None:
     content = command_text(content)
     command = _parse_builtin(content)
-    if group is None:
-        return command
-    if group.overview_aliases:
+    if group and group.overview_aliases:
         key = content.casefold()
         is_alias = any(key == alias.casefold() for alias in group.overview_aliases)
         if is_alias and _is_unmatched(command, group.servers):
             return Command(CommandKind.OVERVIEW)
     # Only plain messages can be server selectors. Never reinterpret a command
     # (even one with an unknown target) or parse the configured name as a command.
-    if command is None and group.direct_server_query and match_server(group.servers, content):
+    if (
+        command is None
+        and group
+        and group.direct_server_query
+        and match_server(group.servers, content)
+    ):
         return Command(CommandKind.QUERY, content)
+    # Existing commands, overview aliases and direct selectors keep their priority.
+    if command is None and (match := re.fullmatch(r"下载进度(?:\s+(.+))?", content)):
+        argument = match[1] or ""
+        if not argument or group is None or match_server_prefix(group.servers, argument)[0]:
+            return Command(CommandKind.DOWNLOAD_PROGRESS, argument)
     return command
 
 
@@ -127,7 +136,7 @@ def match_server(servers: list[ServerConfig], name: str) -> ServerConfig | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def match_rcon_target(
+def match_server_prefix(
     servers: list[ServerConfig], argument: str
 ) -> tuple[ServerConfig | None, str]:
     """Match the longest complete selector, with whitespace before any command."""
@@ -145,6 +154,12 @@ def match_rcon_target(
         _, server, command = max(candidates, key=lambda entry: entry[0])
         return server, command
     return None, ""
+
+
+def match_rcon_target(
+    servers: list[ServerConfig], argument: str
+) -> tuple[ServerConfig | None, str]:
+    return match_server_prefix(servers, argument)
 
 
 def server_query_command(server: ServerConfig, servers: list[ServerConfig]) -> str:

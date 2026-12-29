@@ -117,7 +117,12 @@ class QQClient:
                 self._refresh_at = 0
 
     async def request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        retry: bool = True,
     ) -> dict[str, Any]:
         for attempt in range(2):
             token = await self.access_token()
@@ -131,8 +136,9 @@ class QQClient:
             except QQAPIError as exc:
                 if attempt == 0 and exc.status == 401:
                     await self.invalidate_token(token)
-                    continue
-                if attempt == 0 and exc.status == 429 and 0 <= exc.retry_after <= 10:
+                    if retry:
+                        continue
+                if retry and attempt == 0 and exc.status == 429 and 0 <= exc.retry_after <= 10:
                     await asyncio.sleep(max(0.25, exc.retry_after))
                     continue
                 raise
@@ -209,9 +215,12 @@ class QQClient:
         message_id: str,
         sequence: int,
         content: dict[str, Any],
+        *,
+        retry: bool = True,
     ) -> None:
         await self.request(
             "POST",
             self.group_path(group_openid, "messages"),
             {**content, "msg_id": message_id, "msg_seq": sequence},
+            retry=retry,
         )
