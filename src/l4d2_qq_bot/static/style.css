@@ -1136,6 +1136,15 @@ footer {
     width: 100%;
   }
 
+  .server-heading {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .server-heading-actions {
+    margin-left: auto;
+  }
+
   .group-summary {
     padding: 14px;
   }

@@ -29,6 +29,7 @@
       "servers": [
         {
           "name": "1服",
+          "display_name": "",
           "aliases": ["合作服", "主服"],
           "address": "127.0.0.1:27015",
           "hh_channel_id": "",
@@ -39,6 +40,7 @@
         },
         {
           "name": "2服",
+          "display_name": "",
           "aliases": ["对抗服"],
           "address": "127.0.0.1:27016",
           "voice_connect_url": ""

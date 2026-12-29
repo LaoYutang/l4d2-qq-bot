@@ -130,13 +130,59 @@ async def test_query_buttons_send_plain_commands_with_no_callback_or_emoji_data(
         await app.close()
 
 
+async def test_display_name_changes_only_configured_query_titles(monkeypatch):
+    config = sample_config()
+    config.query.allow_private_connect = True
+    group = config.groups[0]
+    group.direct_server_query = True
+    server = group.servers[0]
+    symbols = "♠♥♦♣🌐🌎🚫🚗⚠⛔⭕❌🚙🚗🚛😺🌸🌻🌹⭐🌙🌕"
+    server.display_name = symbols + "[花园]*"
+    info = SimpleNamespace(
+        server_name="原服名", map_name="c1m1_hotel", player_count=1, max_players=8, ping=0.03
+    )
+    monkeypatch.setattr("a2s.ainfo", AsyncMock(return_value=info))
+    monkeypatch.setattr("a2s.aplayers", AsyncMock(side_effect=TimeoutError))
+    client = AsyncMock()
+    app = BotApplication(client, config, Settings(_env_file=None), None, Mock())
+    try:
+        name = server.display_name
+        for text in (name, f"查询{name}", f"重启{name}", f"设置{name} status"):
+            assert app_module.route_event(event(text, text), config) is None
+            assert app.offer_event(event(text, text)) and app.queue.empty()
+        for text in ("重启1服", "设置合作服 status"):
+            assert app_module.route_event(event(text, text), config).server is server
+
+        app.start()
+        for text in ("查询1服", "合 作服", f"connect {server.address}"):
+            assert app.offer_event(event(text, text, member=text))
+            await asyncio.wait_for(app.queue.join(), 1)
+            assert client.send_group.await_args.args[1] == text
+            payload = client.send_group.await_args.args[3]
+            body = payload["markdown"]["content"]
+            assert body.splitlines()[0] == rf"# {symbols}&#91;花园&#93;\*"
+            assert "原服名" not in body and "玩家列表获取失败" in body
+            retry = text if text.startswith("connect") else "查询 合作服"
+            assert controls(payload)[-1]["action"]["data"] == retry
+
+        await handle(app, client, "connect 203.0.113.20:27015")
+        assert client.send_group.await_args.args[3]["markdown"]["content"].startswith("# 原服名\n")
+        await handle(app, client, "服务器列表")
+        listing = client.send_group.await_args.args[3]["markdown"]["content"]
+        assert "合作服" in listing and symbols not in listing
+    finally:
+        await app.close()
+
+
 async def test_offline_single_server_keeps_a_short_markdown_card_and_query_buttons():
     app, client, _ = application(status=sample_statuses()[1])
+    app.config.groups[0].servers[0].display_name = "🌸 花园"
     try:
         await handle(app, client, "查询1服")
         payload = client.send_group.await_args.args[3]
         assert payload["msg_type"] == 2
         assert payload["markdown"]["content"].startswith("# 合作服\n")
+        assert "🌸 花园" not in payload["markdown"]["content"]
         assert "无法连接" in payload["markdown"]["content"]
         assert [b["action"]["data"] for b in controls(payload)] == ["综合查询", "查询 合作服"]
     finally:
@@ -436,13 +482,17 @@ async def test_overview_shortcuts_keep_two_columns_and_a_separate_refresh_row(
         await app.close()
 
 
-async def test_overview_filters_empty_and_failed_servers_without_renumbering():
+@pytest.mark.parametrize("compact", [False, True])
+async def test_overview_filters_empty_and_failed_servers_without_renumbering(compact):
     config = sample_config()
+    config.groups[0].compact_overview = compact
     config.groups[0].show_overview_server_label = False
     config.groups[0].servers = [
         ServerConfig(name=name, address=f"203.0.113.{i + 1}:27015")
         for i, name in enumerate(("5服", "3服", "9服", "12服"))
     ]
+    config.groups[0].servers[0].display_name = "🌙[月光]*"
+    config.groups[0].servers[1].display_name = "⭐ 星光"
     app, client, query = application(config=config)
 
     async def result(address, *, alias, **kwargs):
@@ -461,12 +511,13 @@ async def test_overview_filters_empty_and_failed_servers_without_renumbering():
         payload = client.send_group.await_args.args[3]
         body = payload["markdown"]["content"]
         assert [line for line in body.splitlines() if line.startswith("**")] == [
-            "**战役5服**",
+            r"**🌙&#91;月光&#93;\***",
             "**&#91;3服&#93; 离线或无法连接**",
             "**战役9服**",
             "**&#91;12服&#93;**",
         ]
-        assert "- 👥 0/8\n- 死亡中心 · 旅馆" in body
+        detail = "👥 0/8 · 死亡中心 · 旅馆" if compact else "- 👥 0/8\n- 死亡中心 · 旅馆"
+        assert detail in body
         assert [(b["render_data"]["label"], b["action"]["data"]) for b in controls(payload)] == [
             ("查询5服", "查询 5服"),
             ("查询12服", "查询 12服"),

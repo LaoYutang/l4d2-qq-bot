@@ -2,6 +2,7 @@
 
 import math
 import unicodedata
+from dataclasses import replace
 
 from ..domain import (
     Card,
@@ -180,7 +181,7 @@ def truncate_width(text: str, width: int) -> str:
     return result + "..."
 
 
-def _overview_field(value: str) -> str:
+def _single_line(value: str) -> str:
     # Unicode line/paragraph separators must not create extra rows in a server entry.
     return " ".join(clean_text(value).splitlines())
 
@@ -193,6 +194,14 @@ def _has_visible_name(name: str) -> bool:
         and unicodedata.category(char)[0] in "LNPS"
         for char in name
     )
+
+
+def with_display_name(status: ServerStatus, display_name: str) -> ServerStatus:
+    """Override the online title for rendering without changing the A2S result or selector."""
+    if not status.online or not display_name:
+        return status
+    name = _single_line(display_name)
+    return replace(status, server_name=name) if _has_visible_name(name) else status
 
 
 def _overview_body(
@@ -221,11 +230,11 @@ def _overview_body(
     for status in statuses:
         if compact:
             rows.append("heading")
-        prefix = f"[{_overview_field(status.alias)}]"
+        prefix = f"[{_single_line(status.alias)}]"
         if not status.online:
             lines.append(f"{prefix} 离线或无法连接")
             continue
-        server_name = _overview_field(status.server_name or "")
+        server_name = _single_line(status.server_name or "")
         title = truncate_width(server_name, 20)
         visible_name = title if title == server_name else title.removesuffix("...")
         has_name = _has_visible_name(visible_name)
@@ -237,10 +246,10 @@ def _overview_body(
         players = f"{status.player_count}/{status.max_players}"
         # The map API returns plain text. Only the upstream pipe convention
         # separates a suffix; dots and colons may be part of a custom title.
-        name = _overview_field(status.map_name or status.map_code).partition("|")[0].strip()
+        name = _single_line(status.map_name or status.map_code).partition("|")[0].strip()
         if compact:
             if not _has_visible_name(name):
-                code = _overview_field(status.map_code)
+                code = _single_line(status.map_code)
                 name = code if _has_visible_name(code) else "未知地图"
             row = CompactDetail(players, truncate_width(name, 28))
             rows.append(row)

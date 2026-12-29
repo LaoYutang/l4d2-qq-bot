@@ -8,7 +8,7 @@ import pytest
 from l4d2_qq_bot.app import BotApplication
 from l4d2_qq_bot.cards.markdown import markdown_card, markdown_text_pages
 from l4d2_qq_bot.cards.renderer import CardRenderer
-from l4d2_qq_bot.cards.views import overview_card, server_card, voice_card
+from l4d2_qq_bot.cards.views import overview_card, server_card, voice_card, with_display_name
 from l4d2_qq_bot.config import ServerConfig, Settings
 from l4d2_qq_bot.demo import sample_config, sample_event, sample_statuses
 from l4d2_qq_bot.domain import VoiceStatus
@@ -137,6 +137,19 @@ def test_overview_unicode_separators_do_not_shift_headings_across_pages():
     ]
 
 
+def test_display_name_is_one_visible_line_and_keeps_the_original_status():
+    status = sample_statuses()[0]
+    assert with_display_name(status, "\t\u200b\u2800\ufe0f") is status
+    renamed = with_display_name(status, "🌐\x00合\n作\u2028服\u2029(周末)\u202e")
+    assert renamed == replace(status, server_name="🌐合作 服 (周末)")
+    assert server_card(renamed).title == "🌐合作 服 (周末)"
+    assert status.server_name == "一起打僵尸 · 合作战役"
+    long_title = with_display_name(status, "🌕" * 21)
+    for compact in (False, True):
+        card = overview_card([long_title], show_header=False, compact=compact)
+        assert card.content.splitlines()[0] == "[合作服] " + "🌕" * 20 + "..."
+
+
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("mode", ["image", "markdown"])
 @pytest.mark.parametrize("show_label", [True, False])
@@ -157,7 +170,8 @@ async def test_overview_switches_in_png_and_plain_text_fallback(mode, show_label
         replace(unnamed, server_name="", player_count=12),
     ]
     group.servers = [ServerConfig(name=s.alias, address=s.address) for s in statuses]
-    query.query.side_effect = statuses
+    group.servers[0].display_name = "合作战役"
+    query.query.side_effect = [replace(statuses[0], server_name="原始服名"), *statuses[1:]]
     app = BotApplication(client, config, settings, renderer, Mock(), query_service=query)
     message = replace(GroupMessage.from_payload(sample_event()), content="综合查询")
     original = overview_card(statuses, show_header=False, compact=compact)

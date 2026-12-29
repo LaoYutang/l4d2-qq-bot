@@ -111,6 +111,48 @@ async def start_configurable_bot(legacy, path, local_server, http_session, monke
     return app, client, query, url
 
 
+async def test_display_name_round_trip_and_live_queries(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = sample_config().model_dump(exclude_defaults=True)
+    app, client, query, url = await start_configurable_bot(
+        legacy, path, local_server, http_session, monkeypatch
+    )
+    symbols = "♠♥♦♣🌐🌎🚫🚗⚠⛔⭕❌🚙🚗🚛😺🌸🌻🌹⭐🌙🌕"
+    name = symbols.ljust(80, "🌕")
+    try:
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        server = data["config"]["groups"][0]["servers"][0]
+        assert server["display_name"] == ""
+        server["display_name"] = name + "🌕"
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 400
+            errors = (await response.json())["errors"]
+            assert errors[0]["field"] == "groups.0.servers.0.display_name"
+
+        for index, value in enumerate((name, "  ")):
+            server["display_name"] = value
+            async with http_session.post(url, headers=HEADERS, json=data) as response:
+                assert response.status == 200
+            async with http_session.get(url, headers=HEADERS) as response:
+                data = await response.json()
+            server = data["config"]["groups"][0]["servers"][0]
+            assert server["display_name"] == value.strip()
+            assert load_config(path).groups[0].servers[0].display_name == value.strip()
+            event = sample_event()
+            event["d"]["id"] = f"query-{index}"
+            event["d"]["author"]["member_openid"] = f"user-{index}"
+            assert app.offer_event(event)
+            await asyncio.wait_for(app.queue.join(), 1)
+            payload = client.send_group.await_args.args[3]
+            title = value.strip() or query.return_value.server_name
+            assert payload["markdown"]["content"].splitlines()[0] == f"# {title}"
+    finally:
+        await app.close()
+
+
 async def test_overview_aliases_apply_to_group_messages_on_save_and_clear(
     local_server, http_session, tmp_path, monkeypatch
 ):

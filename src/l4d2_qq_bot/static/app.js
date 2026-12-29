@@ -101,6 +101,7 @@ function createEmptyGroup() {
 function createEmptyServer() {
   return {
     name: "",
+    display_name: "",
     address: "",
     hh_channel_id: "",
     voice_connect_url: "",
@@ -161,6 +162,7 @@ function normalizeConfig(rawConfig) {
             ...server,
             aliases: Array.isArray(server.aliases) ? server.aliases : [],
             name: asText(server.name),
+            display_name: asText(server.display_name),
             address: asText(server.address),
             hh_channel_id: asText(server.hh_channel_id),
             voice_connect_url: asText(server.voice_connect_url),
@@ -584,7 +586,7 @@ function createGroupCard(group, groupIndex) {
         <div class="toggle-field">
           <div>
             <label class="field-label" for="overview-server-label-${groupIndex}">显示综合查询服名标识</label>
-            <span class="field-hint" id="overview-server-label-hint-${groupIndex}">关闭后，成功获取服务器名称时省略“[1服]”等前缀。查询失败或未返回名称时仍显示。</span>
+            <span class="field-hint" id="overview-server-label-hint-${groupIndex}">关闭后，在线且有可显示名称时省略“[1服]”等前缀。查询失败或无名称时仍显示。</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="overview-server-label-${groupIndex}" data-field="show_overview_server_label" aria-describedby="overview-server-label-hint-${groupIndex}" />
@@ -606,7 +608,7 @@ function createGroupCard(group, groupIndex) {
         <div class="toggle-field">
           <div>
             <label class="field-label" for="direct-query-${groupIndex}">服名直接查询</label>
-            <span class="field-hint" id="direct-query-hint-${groupIndex}">开启后，直接发送完整的服务器名称或别名即可查询，例如“1服”或“合作服”。</span>
+            <span class="field-hint" id="direct-query-hint-${groupIndex}">开启后，直接发送完整的查询快捷名或别名即可查询，例如“1服”或“合作服”。</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="direct-query-${groupIndex}" data-field="direct_server_query" aria-describedby="direct-query-hint-${groupIndex}" />
@@ -639,7 +641,7 @@ function createGroupCard(group, groupIndex) {
         <div class="server-list-heading">
           <div>
             <h3>服务器列表</h3>
-            <p>服务器名用于查询指令匹配，地址支持 host 或 host:port。↑ ↓ 可调整顺序，该顺序就是列表与综合查询中的展示顺序。</p>
+            <p>指令按查询快捷名或别名匹配，地址支持 host 或 host:port。用 ↑ ↓ 调整服务器列表与综合查询中的展示顺序。</p>
           </div>
           <button class="button button-secondary button-small add-server" type="button">＋ 添加服务器</button>
         </div>
@@ -853,13 +855,18 @@ function createServerCard(server, groupIndex, serverIndex) {
     <div class="server-fields">
       <label class="field">
         <span class="field-label">查询快捷名</span>
-        <span class="field-hint">例如 主服务器、对抗服</span>
-        <input type="text" data-field="name" autocomplete="off" placeholder="服务器名称" />
+        <span class="field-hint">例如填写“1服”，群成员可发送“查询1服”</span>
+        <input type="text" data-field="name" autocomplete="off" placeholder="例如 1服" />
       </label>
       <label class="field">
         <span class="field-label">连接地址</span>
         <span class="field-hint">不填写端口时默认使用 27015</span>
         <input type="text" data-field="address" autocomplete="off" placeholder="127.0.0.1:27015" />
+      </label>
+      <label class="field field-wide">
+        <span class="field-label">显示名称（可选）</span>
+        <span class="field-hint">仅用于单服和综合查询，不参与指令匹配。最多 80 个字符，留空时使用游戏服务器返回的名称。</span>
+        <input type="text" data-field="display_name" autocomplete="off" placeholder="例如 🌸 周末合作战役" />
       </label>
       <label class="field">
         <span class="field-label">黑盒语音频道 ID</span>
@@ -911,8 +918,8 @@ function createServerCard(server, groupIndex, serverIndex) {
     field.append(title, note, input);
     card.querySelector(".server-fields").append(field);
   }
-  const fieldNames = ["name", "address", "hh_channel_id", "voice_connect_url", "rcon_password", "panel_url",
-    "panel_token", "aliases"];
+  const fieldNames = ["name", "address", "display_name", "hh_channel_id", "voice_connect_url",
+    "rcon_password", "panel_url", "panel_token", "aliases"];
   for (const fieldName of fieldNames) {
     const input = card.querySelector(`input[data-field="${fieldName}"]`);
     input.value = fieldName === "aliases" ? (server.aliases || []).join(", ") : server[fieldName] || "";
@@ -1006,11 +1013,15 @@ function validateConfig() {
       const name = server.name.trim();
       const nameKey = name.replace(/\s+/g, "");
       if (!name) {
-        add(`群组 ${groupId || groupIndex + 1} 的第 ${serverIndex + 1} 台服务器缺少名称`, `${prefix}.name`);
+        add(`群组 ${groupId || groupIndex + 1} 的第 ${serverIndex + 1} 台服务器缺少查询快捷名`, `${prefix}.name`);
       } else if (serverNames.has(nameKey)) {
-        add(`群组 ${groupId || groupIndex + 1} 中的服务器名称 ${name} 重复`, `${prefix}.name`);
+        add(`群组 ${groupId || groupIndex + 1} 中的查询快捷名 ${name} 重复`, `${prefix}.name`);
       }
       serverNames.add(nameKey);
+
+      if (Array.from(server.display_name.trim()).length > 80) {
+        add(`服务器 ${name || serverIndex + 1} 的显示名称不能超过 80 个字符`, `${prefix}.display_name`);
+      }
 
       const address = server.address.trim();
       if (!address) {

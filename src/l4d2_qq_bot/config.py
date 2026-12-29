@@ -39,8 +39,9 @@ def base_url(value: str) -> str:
 
 
 class ServerConfig(ConfigModel):
-    name: str = Field(
-        min_length=1, max_length=80, description="查询快捷名；显示名称由真实服务器返回"
+    name: str = Field(min_length=1, max_length=80, description="查询快捷名")
+    display_name: str = Field(
+        default="", max_length=80, description="在线查询显示名称，留空使用游戏服务器返回的名称"
     )
     address: str
     aliases: list[str] = Field(default_factory=list, max_length=20)

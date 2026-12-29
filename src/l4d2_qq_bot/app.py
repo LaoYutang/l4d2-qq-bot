@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from .cards.markdown import markdown_card, markdown_text_pages
 from .cards.renderer import CardRenderer
-from .cards.views import clean_text, overview_card, server_card, voice_card
+from .cards.views import clean_text, overview_card, server_card, voice_card, with_display_name
 from .commands import (
     Command,
     CommandKind,
@@ -409,7 +409,8 @@ class BotApplication:
         players: bool = True,
         resources: ApplicationResources | None = None,
     ):
-        return await (resources or self._resources).queries.server(server, group, players=players)
+        status = await (resources or self._resources).queries.server(server, group, players=players)
+        return with_display_name(status, server.display_name)
 
     async def handle_message(
         self, message: GroupMessage, reply: ReplySession, *, deadline: float | None = None
@@ -654,6 +655,7 @@ class BotApplication:
             )
             if server is not None:
                 status = await resources.queries.address(server.address, allow_private=True)
+                status = with_display_name(status, server.display_name)
             else:
                 try:
                     status = await resources.queries.address(
