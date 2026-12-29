@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -44,9 +45,13 @@ class ExternalHTTP:
         *,
         max_bytes: int = 1024 * 1024,
         timeout_seconds: float | None = None,
+        before_request: Callable[[], None] | None = None,
         **kwargs,
     ) -> bytes:
         async with self._semaphore:
+            # Authorization may have changed while waiting for a free slot.
+            if before_request is not None:
+                before_request()
             try:
                 async with self.session.request(
                     method,

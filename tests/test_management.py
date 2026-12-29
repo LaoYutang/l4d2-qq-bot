@@ -1,7 +1,7 @@
 import asyncio
 import struct
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import pytest
 from aiohttp import web
@@ -134,10 +134,17 @@ async def test_configuration_change_and_cancel_clear_pending_operations():
         await service.close()
 
 
-@pytest.mark.parametrize("cancel_during_add", [False, True])
-async def test_batch_reports_unsubmitted_files_when_budget_or_configuration_changes(
-    cancel_during_add,
-):
+@pytest.fixture
+def flash_group():
+    config = group()
+    config.allow_non_admin_flash_transfer = True
+    config.servers[0].panel_url = "https://panel.example"
+    config.servers[0].panel_token = "fixture-panel"
+    return config
+
+
+@pytest.fixture
+def flash_http():
     http = AsyncMock()
     http.json.return_value = {
         "items": [
@@ -145,10 +152,119 @@ async def test_batch_reports_unsubmitted_files_when_budget_or_configuration_chan
             for name in ("a.vpk", "b.vpk")
         ]
     }
+    return http
+
+
+@pytest.mark.parametrize("stage", ["server", "files"])
+@pytest.mark.parametrize("change", ["disable", "demote", "panel_url", "panel_token"])
+async def test_flash_rechecks_access_and_panel_at_each_choice(
+    flash_group, flash_http, stage, change
+):
+    service = ManagementService(flash_http)
+    member = "admin" if change == "demote" else "visitor"
+    flash_group.allow_non_admin_flash_transfer = member == "visitor"
+    message = GroupMessage("one", "group", member, "https://qfile.qq.com/q/fixture")
+    reply = AsyncMock()
+    try:
+        await service.start(parse_command(message.content), flash_group, message, reply)
+        if stage == "files":
+            await service.respond(flash_group, replace(message, content="1"), reply)
+        assert service.has_session(message)
+        changed = flash_group.model_copy(deep=True)
+        if change == "disable":
+            changed.allow_non_admin_flash_transfer = False
+        elif change == "demote":
+            changed.admin_openids.remove(member)
+        else:
+            setattr(changed.servers[0], change, "")
+        await service.respond(changed, replace(message, content="1"), reply)
+        expected = "仅管理员" if change in {"disable", "demote"} else "配置已变更"
+        assert expected in reply.text.await_args.args[0]
+        assert not service.has_session(message)
+        assert flash_http.json.await_count == (1 if stage == "files" else 0)
+        flash_http.read.assert_not_awaited()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("stage", ["server_prompt", "parse", "files_prompt", "add"])
+async def test_reload_during_flash_never_restores_session_or_starts_next_download(
+    flash_group, flash_http, stage
+):
+    service = ManagementService(flash_http)
+    app = BotApplication(
+        AsyncMock(),
+        AppConfig(groups=[flash_group]),
+        Settings(_env_file=None),
+        None,
+        AsyncMock(),
+        management=service,
+    )
+    message = GroupMessage("one", "group", "visitor", "https://qfile.qq.com/q/fixture")
+    reply = AsyncMock()
+
+    def disable_flash(*args, **kwargs):
+        reply.text.side_effect = None
+        updated = app.config.model_copy(deep=True)
+        updated.groups[0].allow_non_admin_flash_transfer = False
+        app.reconfigure(updated, maps=AsyncMock(), voice=AsyncMock())
+        return DEFAULT
+
+    try:
+        if stage == "server_prompt":
+            reply.text.side_effect = disable_flash
+        await app.handle_message(message, reply)
+        if stage != "server_prompt":
+            if stage == "parse":
+                flash_http.json.side_effect = disable_flash
+            elif stage == "files_prompt":
+                reply.text.side_effect = disable_flash
+            await app.handle_message(replace(message, content="1", message_id="two"), reply)
+        if stage == "add":
+            flash_http.read.side_effect = disable_flash
+            await app.handle_message(replace(message, content="全部", message_id="three"), reply)
+            assert "已提交 1 个下载任务" in reply.text.await_args.args[0]
+        assert "配置已变更，已取消" in reply.text.await_args.args[0]
+        assert not service.has_session(message)
+        assert flash_http.read.await_count == (1 if stage == "add" else 0)
+        await app.handle_message(replace(message, message_id="new"), reply)
+        assert "仅管理员" in reply.text.await_args.args[0]
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("stage", ["server", "files"])
+async def test_flash_reload_while_waiting_for_http_slot(flash_group, flash_http, stage):
+    service = ManagementService(flash_http)
+    message = GroupMessage("one", "group", "visitor", "https://qfile.qq.com/q/fixture")
+    reply = AsyncMock()
+    try:
+        await service.start(parse_command(message.content), flash_group, message, reply)
+        if stage == "files":
+            await service.respond(flash_group, replace(message, content="1"), reply)
+        session = Mock()
+        service.http = ExternalHTTP(session, concurrency=1)
+        async with service.http._semaphore:
+            task = asyncio.create_task(
+                service.respond(flash_group, replace(message, content="1"), reply)
+            )
+            await asyncio.sleep(0)
+            assert not service.has_session(message) and not task.done()
+            service.cancel_all()
+        await asyncio.wait_for(task, 1)
+        session.request.assert_not_called()
+        assert "配置已变更，已取消" in reply.text.await_args.args[0]
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("cancel_during_add", [False, True])
+async def test_batch_reports_unsubmitted_files_when_budget_or_configuration_changes(
+    cancel_during_add, flash_group, flash_http
+):
+    http = flash_http
     service = ManagementService(http)
-    config = group()
-    config.servers[0].panel_url = "https://panel.example"
-    config.servers[0].panel_token = "fixture-panel"
+    config = flash_group
     message = GroupMessage("one", "group", "admin", "https://qfile.qq.com/q/fixture")
     reply = AsyncMock()
 

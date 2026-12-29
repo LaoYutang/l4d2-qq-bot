@@ -108,6 +108,7 @@ class GroupConfig(ConfigModel):
     show_overview_server_label: bool = True
     compact_overview: bool = False
     direct_server_query: bool = False
+    allow_non_admin_flash_transfer: bool = Field(default=False, strict=True)
     admin_openids: list[str] = Field(default_factory=list)
     admin_remarks: dict[str, Annotated[str, Field(max_length=80)]] = Field(default_factory=dict)
     hh_room_id: str = ""

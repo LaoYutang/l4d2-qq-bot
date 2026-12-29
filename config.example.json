@@ -22,6 +22,7 @@
       "show_overview_server_label": true,
       "compact_overview": false,
       "direct_server_query": false,
+      "allow_non_admin_flash_transfer": false,
       "admin_openids": [],
       "admin_remarks": {},
       "hh_room_id": "",

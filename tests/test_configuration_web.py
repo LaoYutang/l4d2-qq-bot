@@ -210,6 +210,39 @@ async def test_direct_server_query_is_opt_in_and_applies_per_group_on_save(
         await app.close()
 
 
+async def test_flash_transfer_permission_is_opt_in_per_group(local_server, http_session, tmp_path):
+    path = tmp_path / "config.json"
+    legacy = {"groups": [{"group_openid": "FIRST"}, {"group_openid": "SECOND"}]}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    applied = []
+    settings = Settings(_env_file=None, web_password=PASSWORD)
+    url = await local_server(create_web_app(settings, ConfigStore(path, applied.append)))
+    url += "/api/config"
+    field = "allow_non_admin_flash_transfer"
+
+    async with http_session.get(url, headers=HEADERS) as response:
+        data = await response.json()
+    assert all(group[field] is False for group in data["config"]["groups"])
+    for invalid in ("true", 1, None):
+        data["config"]["groups"][0][field] = invalid
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 400
+            assert (await response.json())["errors"][0]["field"] == f"groups.0.{field}"
+    assert len(applied) == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == legacy
+
+    for enabled in (True, False):
+        data["config"]["groups"][0][field] = enabled
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 200
+        for config in (applied[-1], load_config(path)):
+            assert config.groups[0].allow_non_admin_flash_transfer is enabled
+            assert config.groups[1].allow_non_admin_flash_transfer is False
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        assert [group[field] for group in data["config"]["groups"]] == [enabled, False]
+
+
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("show_header", [True, False])
 @pytest.mark.parametrize("show_label", [True, False])

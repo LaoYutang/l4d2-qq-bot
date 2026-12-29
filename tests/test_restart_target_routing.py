@@ -280,6 +280,7 @@ async def test_restart_confirmation_rechecks_current_permission_and_configuratio
         changed.servers.clear()
     elif change == "permission":
         changed.admin_openids.remove("admin")
+        changed.allow_non_admin_flash_transfer = True
     else:
         field, value = {
             "name": ("name", "Renamed Server"),

@@ -17,6 +17,15 @@ from ..qq.replies import ReplySession
 logger = logging.getLogger(__name__)
 
 RCON_TEXT_MAX_CHARS = 200
+FLASH_DENIED = "权限不足：本群仅管理员可使用 QQ 闪传。"
+
+
+def _can_flash_transfer(group: GroupConfig, message: GroupMessage) -> bool:
+    return (
+        message.group_openid == group.group_openid
+        and bool(message.member_openid.strip())
+        and (message.member_openid in group.admin_openids or group.allow_non_admin_flash_transfer)
+    )
 
 
 @dataclass
@@ -61,7 +70,15 @@ class ManagementService:
             pending.timer.cancel()
         return pending
 
-    def _remember(self, message: GroupMessage, reply: ReplySession, pending: PendingOperation):
+    async def _prompt(
+        self, message: GroupMessage, reply: ReplySession, text: str, pending: PendingOperation
+    ) -> None:
+        generation = self._generation
+        await reply.text(text)
+        # A reload during the QQ request must not restore a cancelled session.
+        if generation != self._generation:
+            await reply.text("配置已变更，已取消")
+            return
         self._pop(message)
         if len(self._sessions) >= 64:
             raise ValueError("当前等待操作过多，请稍后重试。")
@@ -109,28 +126,28 @@ class ManagementService:
             server, text = match_server(group.servers, command.argument), "_restart"
             if server is None:
                 return
-        if message.member_openid not in group.admin_openids:
-            if command.kind != CommandKind.FLASH:
-                await reply.text("权限不足：您不在管理员列表中。")
-            return
         if command.kind == CommandKind.FLASH:
+            if not _can_flash_transfer(group, message):
+                await reply.text(FLASH_DENIED)
+                return
             servers = tuple(s for s in group.servers if s.panel_url and s.panel_token)
             if not servers:
-                await reply.text(
-                    "本群尚未配置带面板地址和面板凭据的服务器，请先在插件配置页填写后再试。"
-                )
+                await reply.text("本群暂无可用的闪传服务器，请联系管理员配置面板地址和凭据。")
                 return
             prompt = (
                 "检测到 QQ 闪传链接，请选择要上传的服务器"
                 "（回复序号，输入其他内容取消，30 秒内有效）：\n"
                 + "\n".join(f"{i}. {clean_text(s.name)}" for i, s in enumerate(servers, 1))
             )
-            await reply.text(prompt)
-            self._remember(
+            await self._prompt(
                 message,
                 reply,
+                prompt,
                 PendingOperation("server", servers=servers, share_url=command.argument),
             )
+            return
+        if message.member_openid not in group.admin_openids:
+            await reply.text("权限不足：您不在管理员列表中。")
             return
         if command.kind != CommandKind.RESTART:
             if server is None:
@@ -149,8 +166,12 @@ class ManagementService:
             await self._execute_rcon(server, text, message, reply, timeout_seconds=timeout_seconds)
             return
         prompt = f"确认重启 {clean_text(server.name)}？"
-        await reply.text(prompt + "（回复“确认”执行，输入其他内容取消，30 秒内有效）")
-        self._remember(message, reply, PendingOperation("rcon", server=server, command=text))
+        await self._prompt(
+            message,
+            reply,
+            prompt + "（回复“确认”执行，输入其他内容取消，30 秒内有效）",
+            PendingOperation("rcon", server=server, command=text),
+        )
 
     async def _execute_rcon(
         self,
@@ -188,13 +209,12 @@ class ManagementService:
         pending = self._pop(message)
         if pending is None:
             return
-        if message.member_openid not in group.admin_openids:
-            await reply.text("权限不足：您不在管理员列表中。")
-            return
-        generation = self._generation
         try:
             text = command_text(message.content)
             if pending.stage == "rcon":
+                if message.member_openid not in group.admin_openids:
+                    await reply.text("权限不足：您不在管理员列表中。")
+                    return
                 if text != "确认":
                     await reply.text("已取消")
                     return
@@ -206,21 +226,33 @@ class ManagementService:
                     server, pending.command, message, reply, timeout_seconds=timeout_seconds
                 )
                 return
+            if pending.stage not in {"server", "files"} or not _can_flash_transfer(group, message):
+                await reply.text(FLASH_DENIED)
+                return
+            generation = self._generation
+
+            def check_access() -> None:
+                if generation != self._generation or not _can_flash_transfer(group, message):
+                    raise PanelError("配置已变更，已取消")
+
+            target = pending.server
             if pending.stage == "server":
                 index = selection(text, len(pending.servers), multiple=False)[0]
-                server = self._current_server(group, pending.servers[index])
-                if not server or not server.panel_token:
-                    await reply.text("配置已变更，已取消")
-                    return
-                panel = PanelClient(self.http, server.panel_url, server.panel_token)
+                target = pending.servers[index]
+            server = self._current_server(group, target)
+            if not server or not server.panel_url or not server.panel_token:
+                await reply.text("配置已变更，已取消")
+                return
+            panel = PanelClient(
+                self.http, server.panel_url, server.panel_token, before_request=check_access
+            )
+            if pending.stage == "server":
                 try:
                     items = await panel.parse(pending.share_url)
                 except PanelError as exc:
                     await reply.text(f"解析闪传链接失败：{exc}")
                     return
-                if generation != self._generation:
-                    await reply.text("配置已变更，已取消")
-                    return
+                check_access()
                 if not items:
                     await reply.text("未解析到可下载的文件（仅支持 .vpk/.zip/.rar/.7z）。")
                     return
@@ -233,17 +265,14 @@ class ManagementService:
                     f"{i}. {clean_text(item['filename'], 40)}（{file_size(item.get('file_size'))}）"
                     for i, item in enumerate(items, 1)
                 )
-                await reply.text("\n".join(lines))
-                self._remember(
-                    message, reply, PendingOperation("files", server=server, items=items)
+                await self._prompt(
+                    message,
+                    reply,
+                    "\n".join(lines),
+                    PendingOperation("files", server=server, items=items),
                 )
                 return
             indices = selection(text, len(pending.items))
-            server = self._current_server(group, pending.server)
-            if not server or not server.panel_token:
-                await reply.text("配置已变更，已取消")
-                return
-            panel = PanelClient(self.http, server.panel_url, server.panel_token)
             results = []
             deadline = asyncio.get_running_loop().time() + timeout_seconds
             for index in indices:
@@ -251,11 +280,9 @@ class ManagementService:
                 if remaining <= 0:
                     results.append((pending.items[index]["filename"], False, "处理超时，未提交"))
                     continue
-                if generation != self._generation:
-                    results.append((pending.items[index]["filename"], False, "配置已变更，已取消"))
-                    continue
                 item = pending.items[index]
                 try:
+                    check_access()
                     async with asyncio.timeout(remaining):
                         await panel.add(item)
                     results.append((item["filename"], True, ""))

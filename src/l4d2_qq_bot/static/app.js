@@ -90,6 +90,7 @@ function createEmptyGroup() {
     show_overview_server_label: true,
     compact_overview: false,
     direct_server_query: false,
+    allow_non_admin_flash_transfer: false,
     hh_room_id: "",
     admin_openids: [],
     admin_remarks: {},
@@ -145,6 +146,7 @@ function normalizeConfig(rawConfig) {
       show_overview_server_label: group.show_overview_server_label !== false,
       compact_overview: group.compact_overview === true,
       direct_server_query: group.direct_server_query === true,
+      allow_non_admin_flash_transfer: group.allow_non_admin_flash_transfer === true,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
         ? [...new Set(group.admin_openids.map(asText).filter(Boolean))]
@@ -608,6 +610,17 @@ function createGroupCard(group, groupIndex) {
           </div>
           <label class="switch">
             <input type="checkbox" id="direct-query-${groupIndex}" data-field="direct_server_query" aria-describedby="direct-query-hint-${groupIndex}" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="toggle-field field-wide">
+          <div>
+            <label class="field-label" for="flash-transfer-${groupIndex}">允许非管理员使用 QQ 闪传</label>
+            <span class="field-hint" id="flash-transfer-hint-${groupIndex}">默认仅管理员可用。开启后，本群普通成员也可提交地图下载任务。“设置”和“重启”仍仅限管理员。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="flash-transfer-${groupIndex}" data-field="allow_non_admin_flash_transfer" aria-describedby="flash-transfer-hint-${groupIndex}" />
             <span class="switch-track"><span class="switch-thumb"></span></span>
             <span class="switch-text" aria-hidden="true"></span>
           </label>

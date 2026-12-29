@@ -1,6 +1,7 @@
 """Upstream panel_client API and selection rules, without AstrBot or response-body logs."""
 
 import re
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 import aiohttp
@@ -59,9 +60,17 @@ def file_size(value: object) -> str:
 
 
 class PanelClient:
-    def __init__(self, http: ExternalHTTP, base_url: str, token: str):
+    def __init__(
+        self,
+        http: ExternalHTTP,
+        base_url: str,
+        token: str,
+        *,
+        before_request: Callable[[], None] | None = None,
+    ):
         self.http, self.base_url = http, base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
+        self._before_request = before_request
 
     async def parse(self, share_url: str) -> list[dict]:
         try:
@@ -71,6 +80,7 @@ class PanelClient:
                 json={"url": share_url},
                 headers=self._headers,
                 timeout_seconds=60,
+                before_request=self._before_request,
             )
         except ExternalAPIError as exc:
             raise PanelError(f"面板请求失败（{exc.reason}）") from None
@@ -95,6 +105,7 @@ class PanelClient:
                 data=form,
                 headers=self._headers,
                 timeout_seconds=30,
+                before_request=self._before_request,
             )
         except ExternalAPIError as exc:
             # A timed out POST may have been accepted. Never retry it automatically.
