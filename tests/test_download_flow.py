@@ -17,6 +17,7 @@ from l4d2_qq_bot.demo import sample_event
 from l4d2_qq_bot.integrations.http import ExternalHTTP
 from l4d2_qq_bot.qq.client import QQClient
 from l4d2_qq_bot.runtime import integrations
+from l4d2_qq_bot.services import downloads
 from l4d2_qq_bot.services.management import ManagementService
 
 SHARE = "https://qfile.qq.com/q/fixture"
@@ -29,7 +30,7 @@ POLL_INTERVAL = 0.05
 async def download_flow(local_server, http_session, monkeypatch):
     monkeypatch.setattr("l4d2_qq_bot.services.downloads.POLL_SECONDS", POLL_INTERVAL)
     replies, tasks, calls = [], [], []
-    panel = SimpleNamespace(snapshot_barrier=None, fail_snapshot=False, fast=False)
+    panel = SimpleNamespace(snapshot_barrier=None, fail_snapshot=False, fast=False, snapshot=None)
     summary = asyncio.Event()
     listed = asyncio.Event()
     files = [
@@ -82,7 +83,8 @@ async def download_flow(local_server, http_session, monkeypatch):
             {"id": str(UUID(int=i)), "filename": name, "status": 2, "progress": 100}
             for i, name in enumerate([MAP, "other-user.vpk"], 100)
         ]
-        return web.json_response([*history, *tasks])
+        rows = panel.snapshot(tasks) if panel.snapshot else tasks
+        return web.json_response([*history, *rows])
 
     server = web.Application()
     server.router.add_post("/token", token)
@@ -153,6 +155,7 @@ async def download_flow(local_server, http_session, monkeypatch):
         yield SimpleNamespace(
             app=app,
             panel=panel,
+            files=files,
             select_server=select_server,
             submit=submit,
             send=send,
@@ -274,6 +277,72 @@ async def test_first_post_add_list_can_already_contain_the_finished_task(downloa
     assert (recipient, body["msg_id"], body["msg_seq"]) == ("first", selection_id, 2)
     assert MAP in body["content"] and "成功 1" in body["content"]
     assert flow.calls == [("list", 0), ("add", MAP), ("list", 1)]
+
+
+@pytest.mark.parametrize(
+    "case", ["unnamed-waiting", "unnamed-downloading", "old-unnamed", "brief", "never-listed"]
+)
+async def test_short_lived_flash_tasks_on_second_server(download_flow, monkeypatch, caplog, case):
+    flow = download_flow
+    name = "M16 AR15.vpk"
+    flow.files[0]["filename"] = name
+    # Scale panel seconds down 10x. A task visible on the first retry can disappear
+    # before the usual 5-second refresh. Start the clock at the first post-add read.
+    tick = 0.1
+    monkeypatch.setattr(downloads, "POLL_SECONDS", 5 * tick)
+    monkeypatch.setattr(downloads, "MATCH_POLL_SECONDS", tick)
+    monkeypatch.setattr(downloads, "MATCH_SECONDS", 8 * tick)
+    first_read = None
+
+    def snapshot(tasks):
+        nonlocal first_read
+        old = {"id": "private-old-task", "filename": "", "status": 0}
+        if not tasks:
+            return [old, {**old, "id": "renamed-task"}] if case == "old-unnamed" else []
+        (task,) = tasks
+        done = {**task, "status": 2, "progress": 100}
+        if case == "old-unnamed":
+            # One historical task stays unnamed, another acquires our exact name
+            # and URL. Its original UUID must still exclude it from the candidates.
+            return [old, {**done, "id": "renamed-task"}, done]
+        if case == "never-listed":
+            return []
+        now = asyncio.get_running_loop().time()
+        if first_read is None:
+            first_read = now
+            if case == "brief":
+                return []
+            status = 0 if case == "unnamed-waiting" else 1
+            return [{**task, "filename": "", "status": status, "progress": 0}]
+        return [done] if 0.5 * tick <= now - first_read < 4 * tick else []
+
+    flow.panel.snapshot = snapshot
+    assert "2服" in await flow.send(SHARE)
+    assert name in await flow.send("2")
+    receipt = await flow.send("1")
+    assert "已提交" in receipt and "无法确认" not in receipt
+    selection_id = flow.replies[2][1]["msg_id"]
+    await asyncio.wait_for(flow.summary.wait(), 3)
+    ((group, summary),) = [(g, b) for g, b in flow.replies if b["msg_seq"] > 1]
+    assert (group, summary["msg_id"], summary["msg_seq"]) == ("first", selection_id, 2)
+    manual = await flow.send(f"下载进度 2服 {name}")
+    assert flow.replies[-1][1]["msg_id"] != selection_id
+    for text in (summary["content"], manual):
+        assert "2服" in text and name in text
+        if case == "never-listed":
+            assert "结果未知" in text and "下载并导入成功" not in text
+        else:
+            assert "下载并导入成功" in text
+    assert [value for action, value in flow.calls if action == "add"] == [name]
+    output = str(flow.replies) + caplog.text
+    for value in [
+        "private-old-task",
+        "renamed-task",
+        "files.example",
+        "fixture-panel-token",
+        flow.tasks[0]["id"],
+    ]:
+        assert value not in output
 
 
 async def test_snapshot_failure_keeps_one_submission_and_does_not_guess_later(download_flow):

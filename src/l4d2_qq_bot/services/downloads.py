@@ -5,7 +5,7 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from ..cards.views import clean_text
 from ..config import GroupConfig, ServerConfig
@@ -22,6 +22,7 @@ from ..qq.replies import TEXT_MESSAGE_MAX_BYTES, ReplySession
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 5
+MATCH_POLL_SECONDS = 1
 MATCH_SECONDS = 15
 TRACK_SECONDS = 30 * 60
 HISTORY_SECONDS = 60 * 60
@@ -46,18 +47,36 @@ class Download:
     digest: bytes
     added_at: float = 0
     require_url: bool = False
+    require_name: bool = False
     conflicted: bool = False
     last: DownloadTask | None = None
     unknown: str = ""
+    mismatch: str = ""
 
     @property
     def finished(self) -> bool:
         return self.last is not None and self.last.status in (2, 3)
 
+    def _matches_identity(self, task: DownloadTask) -> bool:
+        if task.invalid_url or (task.url_digest and task.url_digest != self.digest):
+            return False
+        if task.filename == self.filename:
+            return True
+        # Never use a changed or not-yet-populated name on its own. The panel
+        # keeps the original request URL even when it later adds a VPK suffix.
+        if self.require_name or not self.digest or task.url_digest != self.digest:
+            return False
+        if task.filename == "":
+            return task.status != 2
+        return task.filename == quote(self.filename, safe="") or (
+            not self.filename.endswith(".vpk") and task.filename == self.filename + ".vpk"
+        )
+
     def update(
         self,
         tasks: dict[str, DownloadTask],
         same_name: list[DownloadTask],
+        same_url: list[DownloadTask],
         before: set[str],
         claimed: set[str],
     ) -> None:
@@ -66,8 +85,11 @@ class Download:
         if self.last:
             # Never rebind after a cleanup, even if another task has the same name.
             current = tasks.get(self.last.uuid)
-            if current is None or current.filename != self.filename:
+            if current is None:
                 self.unknown = "任务已不在列表中"
+                return
+            if not self._matches_identity(current):
+                self.unknown = "任务文件名或链接不一致"
                 return
             self.last, self.unknown = current, ""
             return
@@ -76,20 +98,27 @@ class Download:
         if self.conflicted:
             self.unknown = AMBIGUOUS
             return
-        candidates = [task for task in same_name if task.uuid not in before]
-        if not candidates:
-            return
-        exact = [task for task in candidates if self.digest and task.url_digest == self.digest]
-        if len(exact) == 1:
-            match = exact[0]
-        elif len(candidates) == 1 and not self.require_url and not candidates[0].url_digest:
-            match = candidates[0]
-        elif not exact and all(t.url_digest for t in candidates):
-            # Another same-name download may have become visible before ours.
-            return
+        links = [task for task in same_url if task.uuid not in before]
+        if links:
+            if len(links) > 1:
+                self.unknown = "同一链接对应多个新增任务"
+                return
+            match = links[0]
+            if not self._matches_identity(match):
+                self.mismatch = "文件名未确认"
+                return
         else:
-            self.unknown = AMBIGUOUS
-            return
+            candidates = [task for task in same_name if task.uuid not in before]
+            if not candidates:
+                return
+            if all(t.url_digest or t.invalid_url for t in candidates):
+                # An unrelated same-name task may arrive before our own.
+                self.mismatch = "下载链接不一致"
+                return
+            if len(candidates) != 1 or self.require_url or self.mismatch:
+                self.unknown = AMBIGUOUS
+                return
+            match = candidates[0]
         if match.uuid in claimed:
             self.unknown = AMBIGUOUS
             return
@@ -144,7 +173,7 @@ class Batch:
             )
         )
 
-    def expire(self, now: float, *, manual: bool = False) -> None:
+    def expire(self, now: float, *, after_read: bool = False, manual: bool = False) -> None:
         elapsed = now - self.started
         self.timed_out = elapsed >= TRACK_SECONDS
         for item in self.files:
@@ -152,8 +181,9 @@ class Batch:
                 continue
             if item.conflicted:
                 item.unknown = AMBIGUOUS
-            elif not item.last and now - item.added_at >= MATCH_SECONDS:
-                item.unknown = "未能关联任务"
+            elif after_read and not item.last and now - item.added_at >= MATCH_SECONDS:
+                reason = item.mismatch or ("列表读取失败" if self.unavailable else "未见匹配记录")
+                item.unknown = f"未能关联任务，{reason}"
             elif self.timed_out and not manual:
                 item.unknown = "自动跟踪超时"
         if all(f.last or f.unknown for f in self.files):
@@ -211,12 +241,16 @@ class DownloadTracker:
         # Reserve names before the first await. Even two different credentials can
         # see overlapping task lists, so collisions are checked across the panel.
         pending: dict[str, list[Download]] = defaultdict(list)
+        by_url: dict[bytes, list[Download]] = defaultdict(list)
         cutoff = time.monotonic() - MATCH_SECONDS
         for previous in self._batches:
             if _panel_key(previous.panel.url) == key:
                 for item in previous.files:
-                    if not item.last and (not item.added_at or item.added_at > cutoff):
+                    if not item.last and (
+                        not item.unknown or not item.added_at or item.added_at > cutoff
+                    ):
                         pending[item.filename].append(item)
+                        by_url[item.digest].append(item)
         for item in files:
             for other in pending[item.filename]:
                 if other.digest == item.digest:
@@ -224,6 +258,10 @@ class DownloadTracker:
                 else:
                     item.require_url = other.require_url = True
             pending[item.filename].append(item)
+            for other in by_url[item.digest]:
+                if item.filename != other.filename:
+                    item.require_name = other.require_name = True
+            by_url[item.digest].append(item)
         if len(self._batches) >= MAX_BATCHES:
             old = next(
                 (b for b in self._batches if b.ready and not b.active and not b.notification),
@@ -288,10 +326,23 @@ class DownloadTracker:
                 watch.wake.clear()
                 started = time.monotonic()
                 await self._refresh(watch)
-                if not any(b.panel is watch and b.active for b in self._batches):
+                active = [b for b in self._batches if b.panel is watch and b.active]
+                if not active:
                     break
+                # A task may first be absent or unnamed, then finish and be
+                # cleared before a normal poll. Share the faster reads per panel.
+                now = time.monotonic()
+                early = any(
+                    f.added_at
+                    and not f.finished
+                    and not f.unknown
+                    and (not batch.ready or not f.last or now - f.added_at < POLL_SECONDS)
+                    for batch in active
+                    for f in batch.files
+                )
+                interval = min(POLL_SECONDS, MATCH_POLL_SECONDS) if early else POLL_SECONDS
                 try:
-                    async with asyncio.timeout(POLL_SECONDS - (time.monotonic() - started)):
+                    async with asyncio.timeout(interval - (now - started)):
                         await watch.wake.wait()
                 except TimeoutError:
                     pass
@@ -313,9 +364,14 @@ class DownloadTracker:
             if not batches:
                 return
 
+            requested_at = time.monotonic()
+
             def check_access() -> None:
+                nonlocal requested_at
                 if not any(b in self._batches for b in batches):
                     raise PanelError("配置已变更")
+                # Called after ExternalHTTP has acquired its concurrency slot.
+                requested_at = time.monotonic()
 
             client = PanelClient(self.http, watch.url, watch.token, before_request=check_access)
             try:
@@ -324,9 +380,12 @@ class DownloadTracker:
             except (PanelError, TimeoutError):
                 tasks = None
             by_name: dict[str, list[DownloadTask]] = defaultdict(list)
+            by_url: dict[bytes, list[DownloadTask]] = defaultdict(list)
             if tasks and any(not f.last for files in batches.values() for f in files):
                 for row in tasks.values():
                     by_name[row.filename].append(row)
+                    if row.url_digest:
+                        by_url[row.url_digest].append(row)
             claimed = {
                 f.last.uuid
                 for b in self._batches
@@ -343,9 +402,17 @@ class DownloadTracker:
                     batch.refreshed = watch.revision
                 batch.unavailable = tasks is None
                 for item in files:
-                    if tasks is not None and (item.last or now - item.added_at < MATCH_SECONDS):
-                        item.update(tasks, by_name[item.filename], batch.before, claimed)
-                batch.expire(now, manual=batch in requested and tasks is not None)
+                    if tasks is not None and (
+                        item.last or requested_at - item.added_at < MATCH_SECONDS
+                    ):
+                        item.update(
+                            tasks,
+                            by_name[item.filename],
+                            by_url[item.digest],
+                            batch.before,
+                            claimed,
+                        )
+                batch.expire(now, after_read=True, manual=batch in requested and tasks is not None)
                 self._maybe_notify(batch)
 
     def _maybe_notify(self, batch: Batch) -> None:

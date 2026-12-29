@@ -44,6 +44,7 @@ class DownloadTask:
     total_size: int | None = None
     import_rejected: bool = False
     cancelled: bool = False
+    invalid_url: bool = False
 
 
 def _task_snapshot(data: object) -> dict[str, DownloadTask]:
@@ -62,7 +63,9 @@ def _task_snapshot(data: object) -> dict[str, DownloadTask]:
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid)
             or uuid in tasks
             or not isinstance(filename, str)
-            or not filename.strip()
+            # The panel assigns filename after the download response arrives.
+            # Its initial empty string still carries a real UUID for the baseline.
+            or (filename != "" and not filename.strip())
             or type(status) is not int
             or status not in (0, 1, 2, 3)
         ):
@@ -71,11 +74,14 @@ def _task_snapshot(data: object) -> dict[str, DownloadTask]:
         # Only recognize explicit cancellation labels. The raw message can contain
         # signed download links, file paths or other private diagnostic details.
         message = row.get("message")
+        raw_url = row.get("url")
+        digest = download_url_digest(raw_url)
         tasks[uuid] = DownloadTask(
             uuid=uuid,
             filename=filename,
             status=status,
-            url_digest=download_url_digest(row.get("url")),
+            url_digest=digest,
+            invalid_url=raw_url not in (None, "") and not digest,
             progress=_metric(row.get("progress"), 100),
             speed=_metric(row.get("downloadSpeed"), 2**63 - 1),
             total_size=size if type(size) is int and 0 < size < 2**63 else None,

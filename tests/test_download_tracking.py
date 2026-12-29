@@ -1,6 +1,7 @@
 """Task ownership, UUID pinning and lifecycle, without a live panel or QQ."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -298,3 +299,152 @@ def test_oversize_receipt_keeps_submission_counts_and_query_hint():
     assert len(receipt.encode()) <= 3500
     assert "已提交 99 个" in receipt and "提交失败或未确认 1 个" in receipt
     assert "1服" in receipt and "下载进度" in receipt
+
+
+async def test_read_started_before_cutoff_counts_even_if_response_or_receipt_is_late(
+    tracker, group, monkeypatch
+):
+    now = 100.0
+    monkeypatch.setattr(downloads, "time", SimpleNamespace(monotonic=lambda: now))
+    batch = await prepare(tracker, group, "M16 AR15.vpk")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_response(*args, before_request, **kwargs):
+        before_request()
+        entered.set()
+        await release.wait()
+        return [task("instant", 2, "M16 AR15.vpk", url=URL)]
+
+    tracker.http.json.side_effect = slow_response
+    tracker.accepted(batch, 0)
+    now += downloads.MATCH_SECONDS - 1
+    await asyncio.wait_for(entered.wait(), 1)
+    now += 2
+    reply = AsyncMock()
+    tracker.finish(batch, reply)
+    release.set()
+    await wait_for_read(batch)
+    assert batch.files[0].finished
+    await asyncio.sleep(0)
+    reply.try_summary.assert_awaited_once()
+
+
+async def test_read_waiting_for_http_slot_cannot_claim_late_new_task(tracker, group):
+    batch = await prepare(tracker, group)
+
+    async def delayed_request(*args, before_request, **kwargs):
+        batch.files[0].added_at -= downloads.MATCH_SECONDS + 1
+        before_request()
+        return [task(status=2, url=URL)]
+
+    tracker.http.json.side_effect = delayed_request
+    await follow(tracker, batch, [])
+    assert not batch.files[0].last
+    assert "结果未知" in await tracker.progress(group, "user", None, "")
+
+
+async def test_pending_empty_name_pins_only_exact_new_url_then_rejects_replacement(tracker, group):
+    tracker.http.json.return_value = [task("old", 0, "", url=URL)]
+    batch = await prepare(tracker, group, "M16 AR15.vpk")
+    await follow(
+        tracker,
+        batch,
+        [
+            task("old", 2, "M16 AR15.vpk", url=URL),
+            task("other", 0, "", url=URL + "-different"),
+            task("ours", 0, "", url=URL),
+        ],
+    )
+    assert batch.files[0].last.uuid == "ours"
+    assert "等待下载" in await tracker.progress(group, "user", None, "")
+    tracker.http.json.return_value = [task("replacement", 2, "M16 AR15.vpk", url=URL)]
+    report = await tracker.progress(group, "user", None, "")
+    assert "结果未知" in report and "成功" not in report
+
+
+@pytest.mark.parametrize(
+    ("original", "new_name"),
+    [
+        ("M16 AR15.vpk", "M16 AR15.vpk"),
+        ("M16 AR15.vpk", "M16%20AR15.vpk"),
+        ("M16 AR15.VPK", "M16 AR15.VPK.vpk"),
+    ],
+)
+async def test_pending_to_named_terminal_uses_original_name_and_uuid(
+    tracker, group, original, new_name
+):
+    batch = await prepare(tracker, group, original)
+    await follow(tracker, batch, [task("ours", 0, "", url=URL)])
+    batch.files[0].added_at -= downloads.MATCH_SECONDS + 1
+    tracker.http.json.return_value = [task("ours", 2, new_name, url=URL)]
+    report = await tracker.progress(group, "user", None, "")
+    assert original in report and "导入成功" in report
+
+
+@pytest.mark.parametrize("status", [0, 1, 3])
+async def test_empty_name_without_unique_url_is_never_claimed(tracker, group, status):
+    batch = await prepare(tracker, group)
+    await follow(
+        tracker,
+        batch,
+        [
+            task("missing", status, ""),
+            task("one", status, "", url=URL),
+            task("two", status, "", url=URL),
+        ],
+    )
+    assert batch.files[0].last is None
+    assert "结果未知" in await tracker.progress(group, "user", None, "")
+
+
+async def test_same_url_with_two_submitted_names_cannot_claim_blank_name(tracker, group):
+    a = await prepare(tracker, group, "a.vpk")
+    b = await prepare(tracker, group, "b.vpk", server_index=1, member="other")
+    await follow(tracker, a, [task("only", 0, "", url=URL)])
+    await follow(tracker, b, [task("only", 0, "", url=URL)])
+    assert a.files[0].last is None and b.files[0].last is None
+    tracker.http.json.return_value = [task("only", 2, "b.vpk", url=URL)]
+    assert "成功" not in await tracker.progress(group, "user", None, "")
+    assert "成功" in await tracker.progress(group, "other", None, "")
+
+
+@pytest.mark.parametrize("wrong_name", ["other.vpk", "M16 AR15.vpk.zip", "m16 ar15.vpk"])
+async def test_link_alone_does_not_override_a_different_name(tracker, group, wrong_name):
+    batch = await prepare(tracker, group, "M16 AR15.vpk")
+    await follow(tracker, batch, [task("other", 2, wrong_name, url=URL)])
+    assert batch.files[0].last is None
+    assert "成功" not in await tracker.progress(group, "user", None, "")
+
+
+@pytest.mark.parametrize(
+    "different_url", [URL + "-changed", "not-a-link", "https://files.example/map"]
+)
+async def test_no_name_only_match_for_changed_or_invalid_link(tracker, group, different_url):
+    batch = await prepare(tracker, group)
+    await follow(tracker, batch, [task("foreign", 2, url=different_url)])
+    assert batch.files[0].last is None
+    tracker.http.json.return_value = [task("ours", 2, url=URL)]
+    report = await tracker.progress(group, "user", None, "")
+    assert "成功" in report and batch.files[0].last.uuid == "ours"
+
+
+async def test_blank_name_pending_then_changed_url_cannot_report_success(tracker, group):
+    batch = await prepare(tracker, group)
+    await follow(tracker, batch, [task("ours", 1, "", url=URL)])
+    tracker.http.json.return_value = [task("ours", 2, url=URL + "-other")]
+    report = await tracker.progress(group, "user", None, "")
+    assert "结果未知" in report and "成功" not in report and "files.example" not in report
+
+
+async def test_early_failure_without_filename_only_uses_unique_original_link(tracker, group):
+    batch = await prepare(tracker, group)
+    await follow(tracker, batch, [task("ours", 3, "", url=URL, message="private failure")])
+    report = await tracker.progress(group, "user", None, "")
+    assert NAME in report and "失败" in report and "private failure" not in report
+
+
+async def test_success_without_confirmed_filename_is_not_inferred(tracker, group):
+    batch = await prepare(tracker, group)
+    await follow(tracker, batch, [task("unknown", 2, "", url=URL)])
+    assert batch.files[0].last is None
+    assert "成功" not in await tracker.progress(group, "user", None, "")

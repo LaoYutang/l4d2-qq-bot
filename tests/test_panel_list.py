@@ -91,7 +91,7 @@ async def test_optional_metrics_do_not_expose_untrusted_text_or_invent_progress(
         {**TASK, "url": "invalid", "progress": value, "downloadSpeed": value, "totalSize": value}
     ]
     result = await PanelClient(http, "https://panel.example", "fixture").list_tasks()
-    assert result["task-1"] == DownloadTask("task-1", "地图.vpk", 1)
+    assert result["task-1"] == DownloadTask("task-1", "地图.vpk", 1, invalid_url=True)
     assert http.json.await_args.kwargs["timeout_seconds"] == 3
     http.json.return_value = []
     assert await PanelClient(http, "https://panel.example", "fixture").list_tasks() == {}
@@ -113,3 +113,15 @@ async def test_panel_list_error_does_not_echo_response_or_retry(local_server, ht
         await client.list_tasks()
     assert calls == 1
     assert "private data" not in str(error.value)
+
+
+@pytest.mark.parametrize("status", [0, 1, 3])
+async def test_panel_keeps_unnamed_task_ids_in_snapshot(status):
+    http = AsyncMock()
+    http.json.return_value = [
+        {**TASK, "filename": "", "status": status},
+        {**TASK, "id": "done", "status": 2},
+    ]
+    snapshot = await PanelClient(http, "https://panel.example", "fixture").list_tasks()
+    assert snapshot["task-1"].filename == "" and snapshot["task-1"].status == status
+    assert snapshot["done"].filename == TASK["filename"]
