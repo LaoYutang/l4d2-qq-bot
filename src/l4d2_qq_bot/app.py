@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 QUERY_COOLDOWN_SECONDS = 2.0
 QUERY_RECENT_LIMIT = 4096
 OVERVIEW_QUERY_BUTTONS = 4 * BUTTONS_PER_ROW
+MANAGEMENT_KINDS = {CommandKind.RCON, CommandKind.RESTART, CommandKind.FLASH}
+_NEW_OPERATION = object()
 QueryKey = tuple[str, str, str, str]
 
 
@@ -96,6 +98,7 @@ def connect_url(server: ServerConfig, base: str) -> str:
 class QueuedMessage:
     message: GroupMessage
     received_at: float
+    flash_choice: object | None = None
 
 
 @dataclass
@@ -167,8 +170,11 @@ class BotApplication:
             (item for item in self.config.groups if item.group_openid == message.group_openid), None
         )
         pending = group is not None and self._is_session_reply(message)
+        choice = self.management.flash_choice(message) if pending else None
         try:
             command = parse_command(message.content, group)
+            if command and command.kind in MANAGEMENT_KINDS:
+                choice = _NEW_OPERATION
             if group is None and (command is None or command.kind != CommandKind.GROUP_ID):
                 return True
             if command is None and not pending:
@@ -197,7 +203,7 @@ class BotApplication:
         if key in self._seen:
             return True
         try:
-            self.queue.put_nowait(QueuedMessage(message, now))
+            self.queue.put_nowait(QueuedMessage(message, now, choice))
         except asyncio.QueueFull:
             return False
         self._seen[key] = now + 600
@@ -279,6 +285,14 @@ class BotApplication:
             reply = ReplySession(self.client, queued.message, queued_seconds=queued_seconds)
             query_key = None
             try:
+                # An extra selection queued before the file menu appeared must
+                # never confirm downloads or consume a newer session.
+                if (
+                    self.management
+                    and queued.flash_choice is not _NEW_OPERATION
+                    and self.management.flash_choice(queued.message) is not queued.flash_choice
+                ):
+                    continue
                 remaining = self.settings.command_timeout_seconds - queued_seconds
                 if remaining <= 0 or reply.expired:
                     logger.warning("丢弃已超出处理时限的群命令")
@@ -452,7 +466,6 @@ class BotApplication:
             (item for item in config.groups if item.group_openid == message.group_openid), None
         )
         pending = group is not None and self._is_session_reply(message)
-        management_kinds = {CommandKind.RCON, CommandKind.RESTART, CommandKind.FLASH}
 
         async def respond():
             await self.management.respond(
@@ -470,7 +483,7 @@ class BotApplication:
             elif group is not None:
                 await reply.text(str(exc))
             return
-        if pending and (command is None or command.kind not in management_kinds):
+        if pending and (command is None or command.kind not in MANAGEMENT_KINDS):
             await respond()
             return
         if command is not None and command.kind == CommandKind.GROUP_ID:
@@ -499,7 +512,7 @@ class BotApplication:
                 "若仍无法获取，请让对方发送“获取用户ID”。"
             )
             return
-        if command.kind in management_kinds:
+        if command.kind in MANAGEMENT_KINDS:
             if self.management:
                 await self.management.start(
                     command,

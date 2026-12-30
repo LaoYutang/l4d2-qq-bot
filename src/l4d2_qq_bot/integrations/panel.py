@@ -16,6 +16,10 @@ class PanelError(ValueError):
     pass
 
 
+class SubmissionUnconfirmed(PanelError):
+    """An add request may have reached the panel. Never replay it."""
+
+
 def download_url_digest(value: object) -> bytes:
     """Compare the exact submitted URL without retaining signed links in the tracker."""
     url = public_link(value)
@@ -117,19 +121,44 @@ def selection(text: str, count: int, *, multiple: bool = True) -> list[int]:
     return list(dict.fromkeys(number - 1 for number in numbers))
 
 
-def supported_items(items: list[dict]) -> list[dict]:
+@dataclass(frozen=True, slots=True, repr=False)
+class PanelFile:
+    filename: str
+    file_url: str
+    referer: str = ""
+    file_size: str = ""
+    file_id: str = ""
+
+
+def supported_items(items: list[dict]) -> list[PanelFile]:
     result = []
     for item in items:
         name = item.get("filename") or item.get("title")
         if not isinstance(name, str):
             continue
         name = clean_text(name.replace("\\", "/").rsplit("/", 1)[-1], 200)
-        if (
-            item.get("supported") is True
-            and PurePosixPath(name).suffix.lower() in {".vpk", ".zip", ".rar", ".7z"}
-            and public_link(item.get("file_url"))
-        ):
-            result.append({**item, "filename": name})
+        url = public_link(item.get("file_url"))
+        if not url or item.get("supported") is not True:
+            continue
+        if PurePosixPath(name).suffix.lower() not in {".vpk", ".zip", ".rar", ".7z"}:
+            continue
+        # Keep only bounded metadata and this panel's own form fields in the session.
+        size = item.get("file_size")
+        size = str(size).strip() if type(size) in (int, float, str) else ""
+        if re.fullmatch(r"[0-9]+(?:\.0+)?", size):
+            size = size.partition(".")[0].lstrip("0") or "0"
+        identity = item.get("file_id", item.get("id"))
+        if identity is not None and (type(identity) not in (int, str) or len(str(identity)) > 512):
+            continue
+        result.append(
+            PanelFile(
+                name,
+                url,
+                public_link(item.get("referer")),
+                size if len(size) <= 40 else "",
+                str(identity) if identity is not None else "",
+            )
+        )
     return result
 
 
@@ -159,7 +188,7 @@ class PanelClient:
         self._headers = {"Authorization": f"Bearer {token}"}
         self._before_request = before_request
 
-    async def parse(self, share_url: str) -> list[dict]:
+    async def parse(self, share_url: str) -> list[PanelFile]:
         try:
             data = await self.http.json(
                 "POST",
@@ -189,12 +218,15 @@ class PanelClient:
             raise PanelError(f"面板任务列表请求失败（{exc.reason}）") from None
         return _task_snapshot(data)
 
-    async def add(self, item: dict) -> None:
+    async def add(self, item: PanelFile) -> None:
+        # Check before queueing as well as when the HTTP slot becomes available.
+        if self._before_request:
+            self._before_request()
         form = aiohttp.FormData()
         for field, value in (
-            ("url", item["file_url"]),
-            ("filename", item["filename"]),
-            ("referer", public_link(item.get("referer"))),
+            ("url", item.file_url),
+            ("filename", item.filename),
+            ("referer", item.referer),
         ):
             if value:
                 form.add_field(field, value)
@@ -209,4 +241,6 @@ class PanelClient:
             )
         except ExternalAPIError as exc:
             # A timed out POST may have been accepted. Never retry it automatically.
-            raise PanelError(f"面板请求未确认成功（{exc.reason}），请检查面板任务列表") from None
+            raise SubmissionUnconfirmed(
+                f"面板请求未确认成功（{exc.reason}），请检查面板任务列表"
+            ) from None

@@ -9,9 +9,11 @@ import pytest
 
 from l4d2_qq_bot.config import GroupConfig, ServerConfig
 from l4d2_qq_bot.integrations.http import ExternalAPIError
-from l4d2_qq_bot.integrations.panel import PanelClient
+from l4d2_qq_bot.integrations.panel import DownloadTask, PanelClient, PanelFile, download_url_digest
+from l4d2_qq_bot.qq.replies import MAX_PASSIVE_REPLIES, TEXT_MESSAGE_MAX_BYTES, split_text
 from l4d2_qq_bot.services import downloads
-from l4d2_qq_bot.services.downloads import DownloadTracker
+from l4d2_qq_bot.services.downloads import Download, DownloadTracker
+from l4d2_qq_bot.services.flash import PanelFiles, Submission, file_prompt, multi_receipt
 from l4d2_qq_bot.services.management import format_transfer_result
 
 NAME = "同名 战役.vpk"
@@ -54,11 +56,15 @@ async def tracker():
 async def prepare(tracker, group, *names, server_index=0, member="user"):
     server = group.servers[server_index]
     client = PanelClient(tracker.http, server.panel_url, server.panel_token)
-    items = [
-        {"filename": name, "file_url": URL + (str(i) if i else "")}
+    files = [
+        Download(name, download_url_digest(URL + (str(i) if i else "")))
         for i, name in enumerate(names or (NAME,))
     ]
-    return await tracker.prepare(client, group, server, member, items, 90)
+    batches = tracker.reserve(group, member, [(server, files)])
+    if not batches:
+        return None
+    await tracker.snapshot(batches[0], client, 90)
+    return batches[0]
 
 
 async def wait_for_read(batch):
@@ -72,7 +78,7 @@ async def follow(tracker, batch, rows):
     reply = AsyncMock()
     for i in range(len(batch.files)):
         tracker.accepted(batch, i)
-    tracker.finish(batch, reply)
+    tracker.finish([batch], reply)
     await wait_for_read(batch)
     return reply
 
@@ -165,14 +171,14 @@ async def test_slow_later_add_does_not_delay_first_lookup_or_send_early(tracker,
     tracker.accepted(batch, 0)
     await wait_for_read(batch)
     assert batch.files[0].finished and not batch.files[1].last
-    assert not batch.notification
+    assert not batch.transfer.notification
     batch.started -= 30
     tracker.http.json.return_value = [task("second", 2, "second.zip", url=URL + "1")]
     tracker.accepted(batch, 1)
     reply = AsyncMock()
     sent = asyncio.Event()
     reply.try_summary.side_effect = lambda text: sent.set()
-    tracker.finish(batch, reply)
+    tracker.finish([batch], reply)
     await asyncio.wait_for(sent.wait(), 2)
     assert "成功 2" in reply.try_summary.await_args.args[0]
 
@@ -198,7 +204,7 @@ async def test_same_panel_shared_reads_and_separate_credentials(tracker, group):
     ]
     for batch in batches:
         tracker.accepted(batch, 0)
-        tracker.finish(batch, None)
+        tracker.finish([batch], None)
     await asyncio.gather(*(wait_for_read(b) for b in batches))
     assert tracker.http.json.await_count == 2
     assert {c.kwargs["headers"]["Authorization"] for c in tracker.http.json.await_args_list} == {
@@ -249,7 +255,7 @@ async def test_reload_discards_revoked_records(tracker, group, change):
     tracker.http.json.return_value = [task(status=2)]
     assert "未找到" in await tracker.progress(group, "admin", None, "")
     reply.try_summary.assert_not_awaited()
-    assert batch.expiry.cancelled()
+    assert batch.transfer.expiry.cancelled()
 
 
 async def test_bounded_capacity_and_shutdown_during_poll(tracker, group, monkeypatch):
@@ -263,13 +269,77 @@ async def test_bounded_capacity_and_shutdown_during_poll(tracker, group, monkeyp
 
     tracker.http.json.side_effect = blocked
     tracker.accepted(batch, 0)
-    tracker.finish(batch, AsyncMock())
+    tracker.finish([batch], AsyncMock())
     await asyncio.wait_for(entered.wait(), 1)
     worker = batch.panel.worker
     assert await prepare(tracker, group, "other.zip") is None
     await asyncio.wait_for(tracker.close(), 1)
-    assert worker.cancelled() and batch.expiry.cancelled()
+    assert worker.cancelled() and batch.transfer.expiry.cancelled()
     assert not tracker._batches and not tracker._tasks
+
+
+async def test_capacity_fallback_cannot_claim_another_members_task(tracker, group, monkeypatch):
+    monkeypatch.setattr(downloads, "MAX_BATCHES", 1)
+    batch = await prepare(tracker, group)
+    tracker.accepted(batch, 0)
+    tracker.finish([batch], None)
+    assert await prepare(tracker, group, member="other") is None
+    tracker.http.json.return_value = [task("other", 2, url=URL)]
+    result = await tracker.progress(group, "user", None, "")
+    assert "同名" in result and "结果未知" in result and not batch.files[0].last
+
+
+async def test_five_recent_transfers_and_whole_transfer_eviction(tracker, group, monkeypatch):
+    monkeypatch.setattr(downloads, "MAX_BATCHES", 12)
+    for i in range(6):
+        batches = tracker.reserve(
+            group,
+            "user",
+            [(s, [Download(f"map{i}.vpk", b"", failure="缺少文件")]) for s in group.servers[:2]],
+        )
+        tracker.finish(batches, None)
+    report = await tracker.progress(group, "user", None, "")
+    assert "map0" not in report
+    assert all(report.count(f"map{i}.vpk") == 2 for i in range(1, 6))
+    assert "map0" in await tracker.progress(group, "user", group.servers[1], "map0.vpk")
+    assert await prepare(tracker, group, "new.vpk")
+    assert "未找到" in await tracker.progress(group, "user", None, "map0.vpk")
+    assert len(tracker._batches) == 11
+
+
+async def test_largest_menu_keeps_every_index_and_one_compact_reply_per_stage(tracker, group):
+    servers = [
+        group.servers[0].model_copy(
+            update={
+                "name": "服" + "🌍" * 75 + f"-{n:02d}",
+                "panel_url": f"https://panel{n}.example",
+            }
+        )
+        for n in range(32)
+    ]
+    group.servers = servers
+    items = [PanelFile("🌍" * 90 + f"{i:03d}.vpk", f"{URL}-{i}") for i in range(100)]
+    panels = [PanelFiles(server, items) for server in servers]
+    prompt = file_prompt(panels, panels[0])
+    assert "100. " in prompt and len(split_text(prompt)) < MAX_PASSIVE_REPLIES
+    submissions = [Submission.select(p, panels[0], list(range(100))) for p in panels]
+    batches = tracker.reserve(group, "user", [(s.server, s.files) for s in submissions])
+    for batch in batches:
+        for i, file in enumerate(batch.files):
+            file.added_at = 1
+            file.last = DownloadTask(str(i), file.filename, 2)
+    receipt = multi_receipt(submissions, "发送「下载进度」查看状态。")
+    reply = AsyncMock()
+    tracker.finish(batches, reply)
+    await asyncio.sleep(0)
+    reply.try_summary.assert_awaited_once()
+    summary = reply.try_summary.await_args.args[0]
+    assert "成功 3200" in summary and "已提交 3200" in receipt
+    for text in (receipt, summary, await tracker.progress(group, "user", None, "")):
+        assert len(text.encode()) <= TEXT_MESSAGE_MAX_BYTES and "已省略" in text
+        assert all(f"-{i:02d}" in text for i in range(32))
+    exact = await tracker.progress(group, "user", servers[31], items[-1].filename)
+    assert "099.vpk" in exact and "下载并导入成功" in exact
 
 
 async def test_hundred_files_one_bounded_summary_and_history_eviction(tracker, group, monkeypatch):
@@ -322,7 +392,7 @@ async def test_read_started_before_cutoff_counts_even_if_response_or_receipt_is_
     await asyncio.wait_for(entered.wait(), 1)
     now += 2
     reply = AsyncMock()
-    tracker.finish(batch, reply)
+    tracker.finish([batch], reply)
     release.set()
     await wait_for_read(batch)
     assert batch.files[0].finished

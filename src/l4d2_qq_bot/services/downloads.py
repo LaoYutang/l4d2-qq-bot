@@ -14,7 +14,6 @@ from ..integrations.panel import (
     DownloadTask,
     PanelClient,
     PanelError,
-    download_url_digest,
     file_size,
 )
 from ..qq.replies import TEXT_MESSAGE_MAX_BYTES, ReplySession
@@ -53,10 +52,16 @@ class Download:
     last: DownloadTask | None = None
     unknown: str = ""
     mismatch: str = ""
+    failure: str = ""
+    menu_index: int = 0
+
+    def label(self, limit: int) -> str:
+        prefix = f"[{self.menu_index}] " if self.menu_index else ""
+        return prefix + short_name(self.filename, limit)
 
     @property
     def finished(self) -> bool:
-        return self.last is not None and self.last.status in (2, 3)
+        return bool(self.failure) or (self.last is not None and self.last.status in (2, 3))
 
     def _matches_candidate(self, task: DownloadTask) -> bool:
         """Only for the first match. The panel can rewrite metadata after binding."""
@@ -170,6 +175,15 @@ class PanelWatch:
 
 
 @dataclass(eq=False, repr=False)
+class Transfer:
+    """One file-selection reply owns the receipt, history entry and delayed summary."""
+
+    reply: ReplySession | None = None
+    notification: asyncio.Task | None = None
+    expiry: asyncio.TimerHandle | None = None
+
+
+@dataclass(eq=False, repr=False)
 class Batch:
     group_id: str
     owner: str
@@ -177,15 +191,13 @@ class Batch:
     address: str
     panel: PanelWatch
     files: list[Download]
+    transfer: Transfer
     before: set[str] = field(default_factory=set)
     started: float = 0
     ready: bool = False
-    expiry: asyncio.TimerHandle | None = None
     refreshed: int = 0
     unavailable: bool = False
     timed_out: bool = False
-    reply: ReplySession | None = None
-    notification: asyncio.Task | None = None
 
     @property
     def active(self) -> bool:
@@ -219,7 +231,7 @@ class Batch:
                 item.unknown = f"未能关联任务，{reason}"
             elif self.timed_out and not manual:
                 item.unknown = "自动跟踪超时"
-        if all(f.last or f.unknown for f in self.files):
+        if all(f.last or f.unknown or f.failure for f in self.files):
             self.before.clear()
 
 
@@ -231,11 +243,18 @@ class DownloadTracker:
 
     def _remove(self, batch: Batch) -> None:
         self._batches.remove(batch)
-        if batch.expiry:
-            batch.expiry.cancel()
-        if batch.notification:
-            batch.notification.cancel()
+        transfer = batch.transfer
+        if transfer.expiry and not any(b.transfer is transfer for b in self._batches):
+            transfer.expiry.cancel()
+        if transfer.notification:
+            transfer.notification.cancel()
+            transfer.notification = None
         batch.panel.wake.set()
+
+    def _expire(self, transfer: Transfer) -> None:
+        for batch in self._batches.copy():
+            if batch.transfer is transfer:
+                self._remove(batch)
 
     def reconfigure(self, groups: list[GroupConfig], http: ExternalHTTP) -> None:
         self.http = http
@@ -244,6 +263,8 @@ class DownloadTracker:
             group = current.get(batch.group_id)
             if not group or not batch.authorized(group):
                 self._remove(batch)
+        for transfer in self._transfers():
+            self._maybe_notify(transfer)
 
     async def close(self) -> None:
         self.reconfigure([], self.http)
@@ -251,15 +272,44 @@ class DownloadTracker:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    async def prepare(
+    def reserve(
+        self, group: GroupConfig, owner: str, targets: list[tuple[ServerConfig, list[Download]]]
+    ) -> list[Batch]:
+        """Reserve all servers together, without evicting part of an active transfer."""
+        needed = len(self._batches) + len(targets) - MAX_BATCHES
+        if needed > 0:
+            removable = []
+            for batches in self._transfers().values():
+                if all(b.ready and not b.active and not b.transfer.notification for b in batches):
+                    removable.extend(batches)
+                    if len(removable) >= needed:
+                        break
+            if len(removable) < needed:
+                # Even untracked adds can appear in another member's panel list.
+                for server, files in targets:
+                    self._protect_matches(_panel_key(server.panel_url), files)
+                return []
+            for batch in removable:
+                self._remove(batch)
+        transfer = Transfer()
+        return [
+            self._reserve_server(group, owner, server, files, transfer) for server, files in targets
+        ]
+
+    def _transfers(self) -> dict[Transfer, list[Batch]]:
+        transfers = defaultdict(list)
+        for batch in self._batches:
+            transfers[batch.transfer].append(batch)
+        return transfers
+
+    def _reserve_server(
         self,
-        client: PanelClient,
         group: GroupConfig,
-        server: ServerConfig,
         owner: str,
-        items: list[dict],
-        budget: float,
-    ) -> Batch | None:
+        server: ServerConfig,
+        files: list[Download],
+        transfer: Transfer,
+    ) -> Batch:
         key = _panel_key(server.panel_url)
         watch = next(
             (
@@ -269,8 +319,14 @@ class DownloadTracker:
             ),
             PanelWatch(server.panel_url, server.panel_token),
         )
-        files = [Download(i["filename"], download_url_digest(i["file_url"])) for i in items]
-        batch = Batch(group.group_openid, owner, server.name, server.address, watch, files)
+        batch = Batch(
+            group.group_openid, owner, server.name, server.address, watch, files, transfer
+        )
+        self._protect_matches(key, files)
+        self._batches.append(batch)
+        return batch
+
+    def _protect_matches(self, key: tuple, files: list[Download]) -> None:
         # Reserve names before the first await. Even two different credentials can
         # see overlapping task lists, so collisions are checked across the panel.
         pending: dict[str, list[Download]] = defaultdict(list)
@@ -279,12 +335,17 @@ class DownloadTracker:
         for previous in self._batches:
             if _panel_key(previous.panel.url) == key:
                 for item in previous.files:
-                    if not item.last and (
-                        not item.unknown or not item.added_at or item.added_at > cutoff
+                    if (
+                        item.digest
+                        and not item.last
+                        and not item.failure
+                        and (not previous.ready or not item.unknown or item.added_at > cutoff)
                     ):
                         pending[item.filename].append(item)
                         by_url[item.digest].append(item)
         for item in files:
+            if item.failure:
+                continue
             for other in pending[item.filename]:
                 if other.digest == item.digest:
                     item.conflicted = other.conflicted = True
@@ -295,40 +356,29 @@ class DownloadTracker:
                 if item.filename != other.filename:
                     item.require_name = other.require_name = True
             by_url[item.digest].append(item)
-        if len(self._batches) >= MAX_BATCHES:
-            old = next(
-                (b for b in self._batches if b.ready and not b.active and not b.notification),
-                None,
-            )
-            if old is None:
-                return None
-            self._remove(old)
-        self._batches.append(batch)
+
+    async def snapshot(self, batch: Batch, client: PanelClient, budget: float) -> None:
         try:
-            async with asyncio.timeout(min(3, budget / 2)):
+            # The client's 3 s timeout starts after the shared HTTP queue.
+            async with asyncio.timeout(budget / 2):
                 batch.before = set(await client.list_tasks())
-        except (PanelError, TimeoutError):
+        except Exception as exc:
+            if not isinstance(exc, (PanelError, TimeoutError)):
+                logger.warning("读取下载任务快照异常（%s）", type(exc).__name__)
             # A failed read must not suppress a confirmed add or let us claim old tasks.
-            for item in files:
-                item.unknown = "提交前未能读取任务列表"
-        except BaseException:
-            if batch in self._batches:
-                self._remove(batch)
-            raise
-        return batch
+            for item in batch.files:
+                if not item.failure:
+                    item.unknown = "提交前未能读取任务列表"
 
     def accepted(self, batch: Batch, index: int) -> None:
         """An earlier file may finish while a later POST or the QQ receipt is pending."""
-        if batch not in self._batches:
-            return
         now = time.monotonic()
         batch.files[index].added_at = now
+        if batch not in self._batches:
+            return
         first = not batch.started
         if first:
             batch.started = now
-            batch.expiry = asyncio.get_running_loop().call_later(
-                HISTORY_SECONDS, self._remove, batch
-            )
         batch.expire(now)
         if not batch.active:
             return
@@ -340,18 +390,32 @@ class DownloadTracker:
         elif first or index == len(batch.files) - 1:
             watch.wake.set()
 
-    def finish(self, batch: Batch, reply: ReplySession | None) -> None:
-        if batch not in self._batches:
-            return
-        batch.files = [f for f in batch.files if f.added_at]
-        if not batch.files:
-            self._remove(batch)
-            return
-        batch.ready = True
-        batch.expire(time.monotonic())
-        if batch.active or batch.refreshed or any(f.last for f in batch.files):
-            batch.reply = reply
-            self._maybe_notify(batch)
+    def finish(self, batches: list[Batch], reply: ReplySession | None) -> None:
+        """Arm one summary only after all submissions and the combined receipt."""
+        notify = False
+        for batch in batches:
+            if batch not in self._batches:
+                continue
+            batch.files = [
+                f
+                for f in batch.files
+                if f.added_at or len(batches) > 1 and (f.failure or f.unknown)
+            ]
+            if not batch.files:
+                self._remove(batch)
+                continue
+            if not batch.transfer.expiry:
+                batch.transfer.expiry = asyncio.get_running_loop().call_later(
+                    HISTORY_SECONDS, self._expire, batch.transfer
+                )
+            batch.ready = True
+            batch.expire(time.monotonic())
+            if batch.active or batch.refreshed or any(f.last for f in batch.files):
+                notify = True
+        if notify and reply:
+            transfer = batches[0].transfer
+            transfer.reply = reply
+            self._maybe_notify(transfer)
 
     async def _poll(self, watch: PanelWatch) -> None:
         try:
@@ -410,7 +474,9 @@ class DownloadTracker:
             try:
                 async with asyncio.timeout(5):
                     tasks = await client.list_tasks()
-            except (PanelError, TimeoutError):
+            except Exception as exc:
+                if not isinstance(exc, (PanelError, TimeoutError)):
+                    logger.warning("刷新下载任务异常（%s）", type(exc).__name__)
                 tasks = None
             by_name: dict[str, list[DownloadTask]] = defaultdict(list)
             by_url: dict[bytes, list[DownloadTask]] = defaultdict(list)
@@ -446,40 +512,50 @@ class DownloadTracker:
                             claimed,
                         )
                 batch.expire(now, after_read=True, manual=batch in requested and tasks is not None)
-                self._maybe_notify(batch)
+                self._maybe_notify(batch.transfer)
 
-    def _maybe_notify(self, batch: Batch) -> None:
-        if not batch.active and batch.reply:
-            reply, batch.reply = batch.reply, None
-            task = asyncio.create_task(self._notify(batch, reply))
-            batch.notification = task
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+    def _maybe_notify(self, transfer: Transfer) -> None:
+        if not transfer.reply:
+            return
+        batches = [b for b in self._batches if b.transfer is transfer]
+        if not batches or any(b.active for b in batches):
+            return
+        reply, transfer.reply = transfer.reply, None
+        task = asyncio.create_task(self._notify(transfer, reply))
+        transfer.notification = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-    async def _notify(self, batch: Batch, reply: ReplySession) -> None:
+    async def _notify(self, transfer: Transfer, reply: ReplySession) -> None:
         try:
-            if batch in self._batches:
-                await reply.try_summary(_report([(batch, batch.files)], summary=True))
+            visible = [(b, b.files) for b in self._batches if b.transfer is transfer]
+            if visible:
+                await reply.try_summary(_report(visible, summary=True))
         except Exception as exc:
             logger.warning("下载汇总发送失败（%s）", type(exc).__name__)
         finally:
-            batch.notification = None
+            transfer.notification = None
 
     async def progress(
         self, group: GroupConfig, member: str, server: ServerConfig | None, filename: str
     ) -> str:
         visible = []
-        for batch in reversed(self._batches):
-            if not batch.ready or not batch.authorized(group):
-                continue
-            if batch.owner != member and member not in group.admin_openids:
-                continue
-            if server and (server.name, server.address) != (batch.server, batch.address):
-                continue
-            files = [f for f in batch.files if not filename or f.filename == filename]
-            if files:
-                visible.append((batch, files))
-            if len(visible) == 5:
+        matched = 0
+        for batches in reversed(self._transfers().values()):
+            previous = len(visible)
+            for batch in batches:
+                if not batch.ready or not batch.authorized(group):
+                    continue
+                if batch.owner != member and member not in group.admin_openids:
+                    continue
+                if server and (server.name, server.address) != (batch.server, batch.address):
+                    continue
+                files = [f for f in batch.files if not filename or f.filename == filename]
+                if files:
+                    visible.append((batch, files))
+            if len(visible) > previous:
+                matched += 1
+            if matched == 5:
                 break
         if not visible:
             return "未找到可查询的下载记录，请确认服务器及完整文件名。"
@@ -500,6 +576,8 @@ class DownloadTracker:
 
 
 def _status(item: Download, unavailable: bool) -> str:
+    if item.failure:
+        return f"未提交（{item.failure}）"
     last = item.last
     reason = item.unknown or ("暂时无法读取进度" if unavailable else "")
     if not last:
@@ -526,12 +604,42 @@ def _status(item: Download, unavailable: bool) -> str:
     return f"结果未知（{reason}，上次为{state}）" if reason else state
 
 
+def short_name(name: str, limit: int) -> str:
+    """Keep both ends so similar long names and extensions remain distinguishable."""
+    if len(name) <= limit:
+        return name
+    tail = limit // 3
+    return name[: limit - tail - 1] + "…" + name[-tail:]
+
+
 def _report(visible: list[tuple[Batch, list[Download]]], *, summary: bool = False) -> str:
     lines = []
-    for batch, files in visible:
+    compact = []
+    if summary and len(visible) > 1:
+        files = [f for _, selected in visible for f in selected]
         succeeded = sum(bool(f.last and f.last.status == 2) for f in files)
-        failed = sum(bool(f.last and f.last.status == 3) for f in files)
+        failed = sum(f.finished for f in files) - succeeded
+        unknown = len(files) - succeeded - failed
+        lines.append(
+            f"{len(visible)} 台服务器下载汇总 · 成功 {succeeded} · 失败 {failed}"
+            f" · 结果未知 {unknown}"
+        )
+        compact.append(lines[0])
+    compact.append("各服任务数（成功 / 失败 / 未知 / 进行中）")
+    transfers = list(dict.fromkeys(batch.transfer for batch, _ in visible))
+    previous = None
+    for batch, files in visible:
+        if len(transfers) > 1 and previous is not batch.transfer:
+            label = f"第 {transfers.index(batch.transfer) + 1} 批（共 {len(transfers)} 批）"
+            lines.append(label)
+            compact.append(label)
+            previous = batch.transfer
+        succeeded = sum(bool(f.last and f.last.status == 2) for f in files)
+        failed = sum(f.finished for f in files) - succeeded
+        unknown = sum(not f.finished and bool(f.unknown or batch.unavailable) for f in files)
+        pending = len(files) - succeeded - failed - unknown
         name = clean_text(batch.server, 80)
+        compact.append(f"{short_name(name, 16)}　{succeeded} / {failed} / {unknown} / {pending}")
         if summary:
             unknown = len(files) - succeeded - failed
             title = f"{name} 下载汇总 · 成功 {succeeded} · 失败 {failed}"
@@ -541,10 +649,9 @@ def _report(visible: list[tuple[Batch, list[Download]]], *, summary: bool = Fals
             title = f"{name} 下载进度（已结束 {succeeded + failed}/{len(files)}）"
         lines.append(title)
         for item in files:
-            filename = item.filename
-            if len(filename) > 60:
-                filename = filename[:38] + "…" + filename[-20:]
-            lines.append(f"- {filename}　{_status(item, batch.unavailable)}")
+            lines.append(f"- {item.label(60)}　{_status(item, batch.unavailable)}")
+    if len(visible) > 1 and len("\n".join(lines).encode()) > TEXT_MESSAGE_MAX_BYTES:
+        return bounded_text([*compact, "明细已省略，请用「下载进度 服名 完整文件名」查询。"])
     return bounded_text(lines)
 
 

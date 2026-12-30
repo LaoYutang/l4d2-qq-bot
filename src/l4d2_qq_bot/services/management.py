@@ -3,17 +3,20 @@
 import asyncio
 import hashlib
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from ..cards.views import clean_text
 from ..commands import Command, CommandKind, command_text, match_rcon_target, match_server
 from ..config import GroupConfig, ServerConfig
 from ..integrations.http import ExternalHTTP
-from ..integrations.panel import PanelClient, PanelError, file_size, selection
+from ..integrations.panel import PanelClient, PanelError, selection
 from ..integrations.rcon import RCONClient
 from ..qq.protocol import GroupMessage
 from ..qq.replies import ReplySession
 from .downloads import DownloadTracker, bounded_text
+from .flash import PanelFiles, Submission, file_prompt, multi_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -29,15 +32,16 @@ def _can_flash_transfer(group: GroupConfig, message: GroupMessage) -> bool:
     )
 
 
-@dataclass
+@dataclass(repr=False)
 class PendingOperation:
     stage: str
     servers: tuple[ServerConfig, ...] = ()
     server: ServerConfig | None = None
     command: str = ""
     share_url: str = ""
-    items: list[dict] = field(default_factory=list)
+    panels: list[PanelFiles] = field(default_factory=list)
     timer: asyncio.TimerHandle | None = None
+    token: object = field(default_factory=object)
 
 
 class ManagementService:
@@ -50,7 +54,14 @@ class ManagementService:
         self._generation = 0
 
     def has_session(self, message: GroupMessage) -> bool:
-        return (message.group_openid, message.member_openid) in self._sessions
+        pending = self._sessions.get((message.group_openid, message.member_openid))
+        return pending is not None and pending.timer is not None
+
+    def flash_choice(self, message: GroupMessage) -> object | None:
+        pending = self._sessions.get((message.group_openid, message.member_openid))
+        if pending and pending.timer and pending.stage in {"server", "files"}:
+            return pending.token
+        return None
 
     def reconfigure(self, groups: list[GroupConfig], http: ExternalHTTP) -> None:
         self.http = http
@@ -93,21 +104,36 @@ class ManagementService:
         pending = self._sessions.pop((message.group_openid, message.member_openid), None)
         if pending and pending.timer:
             pending.timer.cancel()
+            pending.timer = None
         return pending
+
+    @contextmanager
+    def _preparing(
+        self, message: GroupMessage, pending: PendingOperation
+    ) -> Iterator[tuple[str, str]]:
+        # Reserve the member's slot while parsing or sending QQ prompts. A newer
+        # command can supersede it, but selections are accepted only after delivery.
+        key = message.group_openid, message.member_openid
+        if len(self._sessions) >= 64:
+            raise ValueError("当前等待操作过多，请稍后重试。")
+        self._sessions[key] = pending
+        try:
+            yield key
+        finally:
+            if self._sessions.get(key) is pending:
+                self._sessions.pop(key)
 
     async def _prompt(
         self, message: GroupMessage, reply: ReplySession, text: str, pending: PendingOperation
     ) -> None:
         generation = self._generation
-        await reply.text(text)
-        # A reload during the QQ request must not restore a cancelled session.
-        if generation != self._generation:
-            await reply.text("配置已变更，已取消")
-            return
-        self._pop(message)
-        if len(self._sessions) >= 64:
-            raise ValueError("当前等待操作过多，请稍后重试。")
-        key = message.group_openid, message.member_openid
+        with self._preparing(message, pending) as key:
+            await reply.text(text)
+            if generation != self._generation:
+                await reply.text("配置已变更，已取消")
+                return
+            if self._sessions.get(key) is not pending:
+                return
         self._sessions[key] = pending
 
         async def notify():
@@ -155,13 +181,14 @@ class ManagementService:
             if not _can_flash_transfer(group, message):
                 await reply.text(FLASH_DENIED)
                 return
-            servers = tuple(s for s in group.servers if s.panel_url and s.panel_token)
+            servers = tuple(s.model_copy() for s in group.servers if s.panel_url and s.panel_token)
             if not servers:
                 await reply.text("本群暂无可用的闪传服务器，请联系管理员配置面板地址和凭据。")
                 return
             prompt = (
                 "检测到 QQ 闪传链接，请选择要上传的服务器"
-                "（回复序号，输入其他内容取消，30 秒内有效）：\n"
+                "（回复序号，如 1 或 1,2,3,4，支持中文逗号；回复“全部”选择全部；"
+                "输入其他内容取消，30 秒内有效）：\n"
                 + "\n".join(f"{i}. {clean_text(s.name)}" for i, s in enumerate(servers, 1))
             )
             await self._prompt(
@@ -231,6 +258,8 @@ class ManagementService:
         *,
         timeout_seconds: float = 90,
     ) -> None:
+        if not self.has_session(message):
+            return
         pending = self._pop(message)
         if pending is None:
             return
@@ -260,86 +289,89 @@ class ManagementService:
                 if generation != self._generation or not _can_flash_transfer(group, message):
                     raise PanelError("配置已变更，已取消")
 
-            target = pending.server
+            deadline = asyncio.get_running_loop().time() + timeout_seconds
+            servers = pending.servers
             if pending.stage == "server":
-                index = selection(text, len(pending.servers), multiple=False)[0]
-                target = pending.servers[index]
-            server = self._current_server(group, target)
-            if not server or not server.panel_url or not server.panel_token:
-                await reply.text("配置已变更，已取消")
-                return
-            panel = PanelClient(
-                self.http, server.panel_url, server.panel_token, before_request=check_access
-            )
-            if pending.stage == "server":
-                try:
-                    items = await panel.parse(pending.share_url)
-                except PanelError as exc:
-                    await reply.text(f"解析闪传链接失败：{exc}")
-                    return
-                check_access()
-                if not items:
-                    await reply.text("未解析到可下载的文件（仅支持 .vpk/.zip/.rar/.7z）。")
-                    return
-                lines = [
-                    f"{clean_text(server.name)} 解析成功，共 {len(items)} 个可下载文件，"
-                    "请选择要下载的文件（回复序号，多个用逗号分隔；回复“全部”下载全部；"
-                    "输入其他内容取消，30 秒内有效）："
-                ]
-                lines.extend(
-                    f"{i}. {clean_text(item['filename'], 40)}（{file_size(item.get('file_size'))}）"
-                    for i, item in enumerate(items, 1)
+                servers = tuple(servers[i] for i in selection(text, len(servers)))
+            clients = []
+            for server in servers:
+                current = self._current_server(group, server)
+                if not current or (current.panel_url, current.panel_token) != (
+                    server.panel_url,
+                    server.panel_token,
+                ):
+                    raise PanelError("配置已变更，已取消")
+                clients.append(
+                    PanelClient(
+                        self.http, server.panel_url, server.panel_token, before_request=check_access
+                    )
                 )
+            if pending.stage == "server":
+                with self._preparing(message, pending) as key:
+                    panels = await asyncio.gather(
+                        *(
+                            PanelFiles.resolve(server, client, pending.share_url, deadline)
+                            for server, client in zip(servers, clients, strict=True)
+                        )
+                    )
+                    check_access()
+                    if self._sessions.get(key) is not pending:
+                        return
+                reference = next((p for p in panels if p.items), None)
+                prompt = file_prompt(panels, reference)
+                if not reference:
+                    await reply.text(prompt)
+                    return
                 await self._prompt(
                     message,
                     reply,
-                    "\n".join(lines),
-                    PendingOperation("files", server=server, items=items),
+                    prompt,
+                    PendingOperation("files", servers=servers, panels=panels),
                 )
                 return
-            indices = selection(text, len(pending.items))
-            items = [pending.items[i] for i in indices]
-            deadline = asyncio.get_running_loop().time() + timeout_seconds
-            batch = None
-            if timeout_seconds > 0:
-                batch = await self.downloads.prepare(
-                    panel, group, server, message.member_openid, items, timeout_seconds
-                )
-            results = []
-            acknowledged = False
+            reference = next(p for p in pending.panels if p.items)
+            indices = selection(text, len(reference.items))
+            submissions = [Submission.select(p, reference, indices) for p in pending.panels]
+            batches = self.downloads.reserve(
+                group, message.member_openid, [(s.server, s.files) for s in submissions]
+            )
+            summary_reply = None
             try:
-                for index, item in enumerate(items):
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        results.append((item["filename"], False, "处理超时，未提交"))
-                        continue
-                    try:
-                        check_access()
-                        async with asyncio.timeout(remaining):
-                            await panel.add(item)
-                        results.append((item["filename"], True, ""))
-                        if batch:
-                            self.downloads.accepted(batch, index)
-                    except TimeoutError:
-                        results.append(
-                            (item["filename"], False, "提交状态未确认，请检查面板任务列表")
+                async with asyncio.TaskGroup() as tasks:
+                    for i, submission in enumerate(submissions):
+                        tasks.create_task(
+                            submission.submit(
+                                clients[i],
+                                self.downloads,
+                                batches[i] if batches else None,
+                                deadline,
+                            )
                         )
-                    except PanelError as exc:
-                        results.append((item["filename"], False, str(exc)))
-                self._audit(message, "download", all(ok for _, ok, _ in results))
+                files = [f for s in submissions for f in s.files]
+                self._audit(message, "download", all(f.added_at for f in files))
                 hint = ""
-                if any(ok for _, ok, _ in results):
-                    if not batch or generation != self._generation:
+                if any(f.added_at for f in files):
+                    if not batches or generation != self._generation:
                         hint = "本批无法跟踪下载进度，请查看面板任务列表。"
-                    elif any(f.unknown or f.conflicted for f in batch.files):
+                    elif any(f.unknown or f.conflicted for f in files if f.added_at):
                         hint = "有任务的下载进度无法确认，请查看面板任务列表。"
                     else:
                         hint = "发送「下载进度」查看状态。"
-                await reply.text(format_transfer_result(results, hint, server.name))
-                acknowledged = True
+                final = False
+                if len(submissions) == 1:
+                    results = [
+                        (f.filename, bool(f.added_at), f.failure or f.unknown) for f in files
+                    ]
+                    receipt = format_transfer_result(results, hint, servers[0].name)
+                else:
+                    # If nothing can be tracked, the receipt is the only report.
+                    final = all(not f.added_at or f.unknown for f in files)
+                    receipt = multi_receipt(submissions, hint, final=final)
+                await reply.text(receipt)
+                if not final:
+                    summary_reply = reply
             finally:
-                if batch:
-                    self.downloads.finish(batch, reply if acknowledged else None)
+                self.downloads.finish(batches, summary_reply)
         except ValueError as exc:
             await reply.text(str(exc))
 

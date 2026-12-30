@@ -36,7 +36,7 @@
           "hh_channel_id": "",
           "voice_connect_url": "",
           "rcon_password": "",
-          "panel_url": "",
+          "panel_url": "https://panel-1.example",
           "panel_token": ""
         },
         {
@@ -45,7 +45,7 @@
           "aliases": ["对抗服"],
           "address": "127.0.0.1:27016",
           "voice_connect_url": "",
-          "panel_url": "",
+          "panel_url": "https://panel-2.example",
           "panel_token": ""
         }
       ]
