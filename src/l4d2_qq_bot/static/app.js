@@ -1,5 +1,6 @@
 // Adapted from LaoYutang/l4d2-with-astrbot pages/settings/app.js (AGPL-3.0).
 const PASSWORD_KEY = "l4d2-config-password";
+const DEFAULT_FLASH_TRANSFER_KEYWORD = "下载";
 let password = "";
 try { password = localStorage.getItem(PASSWORD_KEY) || ""; } catch {}
 
@@ -91,6 +92,7 @@ function createEmptyGroup() {
     compact_overview: false,
     direct_server_query: false,
     allow_non_admin_flash_transfer: false,
+    flash_transfer_keyword: DEFAULT_FLASH_TRANSFER_KEYWORD,
     hh_room_id: "",
     admin_openids: [],
     admin_remarks: {},
@@ -148,6 +150,7 @@ function normalizeConfig(rawConfig) {
       compact_overview: group.compact_overview === true,
       direct_server_query: group.direct_server_query === true,
       allow_non_admin_flash_transfer: group.allow_non_admin_flash_transfer === true,
+      flash_transfer_keyword: asText(group.flash_transfer_keyword).trim() || DEFAULT_FLASH_TRANSFER_KEYWORD,
       hh_room_id: asText(group.hh_room_id),
       admin_openids: Array.isArray(group.admin_openids)
         ? [...new Set(group.admin_openids.map(asText).filter(Boolean))]
@@ -616,7 +619,7 @@ function createGroupCard(group, groupIndex) {
             <span class="switch-text" aria-hidden="true"></span>
           </label>
         </div>
-        <div class="toggle-field field-wide">
+        <div class="toggle-field">
           <div>
             <label class="field-label" for="flash-transfer-${groupIndex}">允许非管理员使用 QQ 闪传</label>
             <span class="field-hint" id="flash-transfer-hint-${groupIndex}">默认仅管理员可用。开启后，本群普通成员也可提交地图下载任务，并用“下载进度”查询自己的任务。“设置”和“重启”仍仅限管理员。</span>
@@ -627,6 +630,11 @@ function createGroupCard(group, groupIndex) {
             <span class="switch-text" aria-hidden="true"></span>
           </label>
         </div>
+        <label class="field">
+          <span class="field-label">闪传关键词</span>
+          <span class="field-hint">消息开头写关键词，后接 QQ 闪传链接，可用空格或换行分隔。只发链接不触发。留空保存恢复“${DEFAULT_FLASH_TRANSFER_KEYWORD}”。</span>
+          <input type="text" data-field="flash_transfer_keyword" autocomplete="off" placeholder="${DEFAULT_FLASH_TRANSFER_KEYWORD}" />
+        </label>
         <div class="admin-editor">
           <span class="field-label">管理员用户</span>
           <span class="field-hint">在群中发送“获取用户ID”查询自己，或发送“获取用户ID @某人”查询指定成员，再复制结果；请通过 QQ 的 @ 功能选择成员。支持回车或逗号批量添加，每个 ID 可单独填写备注。</span>
@@ -657,6 +665,7 @@ function createGroupCard(group, groupIndex) {
   const groupIdInput = details.querySelector('input[data-field="group_openid"]');
   const roomIdInput = details.querySelector('input[data-field="hh_room_id"]');
   const overviewAliasesInput = details.querySelector('input[data-field="overview_aliases"]');
+  const flashKeywordInput = details.querySelector('input[data-field="flash_transfer_keyword"]');
   const adminInput = details.querySelector(".admin-input");
   const adminList = details.querySelector(".admin-list");
   const serversList = details.querySelector(".servers-list");
@@ -676,6 +685,8 @@ function createGroupCard(group, groupIndex) {
   roomIdInput.dataset.path = `groups.${groupIndex}.hh_room_id`;
   overviewAliasesInput.value = group.overview_aliases.join(", ");
   overviewAliasesInput.dataset.path = `groups.${groupIndex}.overview_aliases`;
+  flashKeywordInput.value = group.flash_transfer_keyword;
+  flashKeywordInput.dataset.path = `groups.${groupIndex}.flash_transfer_keyword`;
   updateGroupSummary();
 
   groupNameInput.addEventListener("input", () => {
@@ -695,6 +706,10 @@ function createGroupCard(group, groupIndex) {
   });
   overviewAliasesInput.addEventListener("input", () => {
     group.overview_aliases = splitAliases(overviewAliasesInput.value);
+    markDirty();
+  });
+  flashKeywordInput.addEventListener("input", () => {
+    group.flash_transfer_keyword = flashKeywordInput.value;
     markDirty();
   });
   for (const input of details.querySelectorAll('.group-fields input[type="checkbox"][data-field]')) {
@@ -1006,6 +1021,10 @@ function validateConfig() {
       add(`群组 ID ${groupId} 重复`, groupPath);
     }
     groupIds.add(groupId);
+
+    if (Array.from(group.flash_transfer_keyword.trim()).length > 80) {
+      add(`群组 ${groupId || groupIndex + 1} 的闪传关键词不能超过 80 个字符`, `groups.${groupIndex}.flash_transfer_keyword`);
+    }
 
     const serverNames = new Set();
     group.servers.forEach((server, serverIndex) => {

@@ -13,6 +13,7 @@ from l4d2_qq_bot.qq.client import QQClient
 from l4d2_qq_bot.services.management import ManagementService
 
 SHARE_URL = "https://qfile.qq.com/q/fixture"
+FLASH_COMMAND = f"下载 {SHARE_URL}"
 
 
 @pytest.fixture
@@ -62,10 +63,11 @@ async def flash_flow(local_server, http_session):
     opened = restricted.model_copy(deep=True)
     opened.group_openid = "open"
     opened.allow_non_admin_flash_transfer = True
+    custom = opened.model_copy(update={"group_openid": "custom", "flash_transfer_keyword": "取图"})
     rcon = AsyncMock()
     app = BotApplication(
         client,
-        AppConfig(groups=[restricted, opened]),
+        AppConfig(groups=[restricted, opened, custom]),
         Settings(_env_file=None),
         None,
         Mock(record=Mock(return_value=False)),
@@ -73,17 +75,17 @@ async def flash_flow(local_server, http_session):
     )
     ids = count()
 
-    async def send(group, member, content):
+    async def send(group, member, content, *, event_type="GROUP_MESSAGE_CREATE"):
         event = sample_event()
+        event["t"] = event_type
         message_id = str(next(ids))
         event["d"].update(group_openid=group, content=content, id=message_id)
         event["d"]["author"]["member_openid"] = member
-        if content != SHARE_URL:
-            event["t"] = "GROUP_MESSAGE_CREATE"
         assert app.offer_event(event)
-        await asyncio.wait_for(app.queue.join(), 2)
-        if not replies:
+        # Check before yielding to workers so ignored chat must bypass the queue.
+        if app.queue.empty():
             return None
+        await asyncio.wait_for(app.queue.join(), 2)
         assert len(replies) == 1
         recipient, body = replies.pop()
         assert (recipient, body["msg_id"], body["msg_seq"], body["msg_type"]) == (
@@ -101,11 +103,60 @@ async def flash_flow(local_server, http_session):
         await app.close()
 
 
+@pytest.mark.parametrize("member", ["admin", "visitor"])
+@pytest.mark.parametrize("event_type", ["GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"])
+async def test_shared_links_without_a_flash_command_are_silent(flash_flow, member, event_type):
+    send, panel_calls, _ = flash_flow
+    for text in (
+        SHARE_URL,
+        f"分享地图 {SHARE_URL}",
+        f"请下载 {SHARE_URL}",
+        f"下载这个 {SHARE_URL}",
+        f"下载 https://example.org/?next={SHARE_URL}",
+        f"<@!bot_id> {SHARE_URL}",
+    ):
+        assert await send("restricted", member, text, event_type=event_type) is None
+    assert await send("restricted", member, "1") is None
+    assert not panel_calls
+
+
+@pytest.mark.parametrize(
+    ("event_type", "command"),
+    [
+        ("GROUP_MESSAGE_CREATE", f"取图{SHARE_URL}"),
+        ("GROUP_AT_MESSAGE_CREATE", f"<@!bot_id> /取图\n{SHARE_URL}"),
+    ],
+)
+async def test_flash_keyword_is_group_specific(flash_flow, event_type, command):
+    send, panel_calls, _ = flash_flow
+    assert await send("custom", "visitor", FLASH_COMMAND) is None
+    assert await send("open", "visitor", command, event_type=event_type) is None
+    assert "1服" in await send("custom", "visitor", command, event_type=event_type)
+    assert not panel_calls
+    assert "a.vpk" in await send("custom", "visitor", "1")
+    assert panel_calls == [("parse", SHARE_URL)]
+    assert "已提交 1 个下载任务" in await send("custom", "visitor", "全部")
+    assert panel_calls == [("parse", SHARE_URL), ("add", "a.vpk")]
+
+
+async def test_chat_links_preserve_pending_flash_choices(flash_flow):
+    send, panel_calls, _ = flash_flow
+    other_url = "https://qfile.qq.com/q/other"
+    assert "1服" in await send("open", "visitor", FLASH_COMMAND)
+    assert await send("open", "visitor", other_url) is None
+    assert not panel_calls
+    assert "a.vpk" in await send("open", "visitor", "1")
+    assert await send("open", "visitor", f"这张地图也不错 {other_url}") is None
+    assert panel_calls == [("parse", SHARE_URL)]
+    assert "已提交 1 个下载任务" in await send("open", "visitor", "全部")
+    assert panel_calls == [("parse", SHARE_URL), ("add", "a.vpk")]
+
+
 @pytest.mark.parametrize("group", ["restricted", "open"])
 @pytest.mark.parametrize("member", ["admin", "visitor"])
 async def test_flash_transfer_from_group_events(flash_flow, group, member):
     send, panel_calls, _ = flash_flow
-    prompt = await send(group, member, SHARE_URL)
+    prompt = await send(group, member, FLASH_COMMAND, event_type="GROUP_AT_MESSAGE_CREATE")
     assert prompt and "2服" not in prompt
     assert not panel_calls
     if group == "restricted" and member == "visitor":
@@ -122,11 +173,11 @@ async def test_flash_transfer_from_group_events(flash_flow, group, member):
 
 async def test_open_flash_transfer_stays_within_group_and_member(flash_flow):
     send, panel_calls, _ = flash_flow
-    assert "1服" in await send("open", "visitor", SHARE_URL)
-    assert await send("unknown", "visitor", SHARE_URL) is None
-    assert await send("open", "", SHARE_URL) is None
-    assert "1服" not in await send("open", "   ", SHARE_URL)
-    assert "仅管理员" in await send("restricted", "visitor", SHARE_URL)
+    assert "1服" in await send("open", "visitor", FLASH_COMMAND)
+    assert await send("unknown", "visitor", FLASH_COMMAND) is None
+    assert await send("open", "", FLASH_COMMAND) is None
+    assert "1服" not in await send("open", "   ", FLASH_COMMAND)
+    assert "仅管理员" in await send("restricted", "visitor", FLASH_COMMAND)
     assert await send("restricted", "visitor", "1") is None
     assert await send("open", "admin", "1") is None
     assert not panel_calls
@@ -141,7 +192,7 @@ async def test_open_flash_transfer_stays_within_group_and_member(flash_flow):
 @pytest.mark.parametrize("command", ["设置1服 status", "重启1服"])
 async def test_open_flash_transfer_does_not_grant_rcon(flash_flow, command):
     send, panel_calls, rcon = flash_flow
-    assert "1服" in await send("open", "visitor", SHARE_URL)
+    assert "1服" in await send("open", "visitor", FLASH_COMMAND)
     assert "权限不足" in await send("open", "visitor", command)
     assert await send("open", "visitor", "确认") is None
     rcon.execute.assert_not_awaited()

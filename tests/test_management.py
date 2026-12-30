@@ -14,6 +14,8 @@ from l4d2_qq_bot.integrations.rcon import RCONClient
 from l4d2_qq_bot.qq.protocol import GroupMessage
 from l4d2_qq_bot.services.management import ManagementService
 
+FLASH_COMMAND = "下载 https://qfile.qq.com/q/fixture"
+
 
 def group():
     return GroupConfig(
@@ -163,10 +165,12 @@ async def test_flash_rechecks_access_and_panel_at_each_choice(
     service = ManagementService(flash_http)
     member = "admin" if change == "demote" else "visitor"
     flash_group.allow_non_admin_flash_transfer = member == "visitor"
-    message = GroupMessage("one", "group", member, "https://qfile.qq.com/q/fixture")
+    message = GroupMessage("one", "group", member, FLASH_COMMAND)
     reply = AsyncMock()
     try:
-        await service.start(parse_command(message.content), flash_group, message, reply)
+        await service.start(
+            parse_command(message.content, flash_group), flash_group, message, reply
+        )
         if stage == "files":
             await service.respond(flash_group, replace(message, content="1"), reply)
         assert service.has_session(message)
@@ -200,7 +204,7 @@ async def test_reload_during_flash_never_restores_session_or_starts_next_downloa
         AsyncMock(),
         management=service,
     )
-    message = GroupMessage("one", "group", "visitor", "https://qfile.qq.com/q/fixture")
+    message = GroupMessage("one", "group", "visitor", FLASH_COMMAND)
     reply = AsyncMock()
 
     def disable_flash(*args, **kwargs):
@@ -236,10 +240,12 @@ async def test_reload_during_flash_never_restores_session_or_starts_next_downloa
 @pytest.mark.parametrize("stage", ["server", "files"])
 async def test_flash_reload_while_waiting_for_http_slot(flash_group, flash_http, stage):
     service = ManagementService(flash_http)
-    message = GroupMessage("one", "group", "visitor", "https://qfile.qq.com/q/fixture")
+    message = GroupMessage("one", "group", "visitor", FLASH_COMMAND)
     reply = AsyncMock()
     try:
-        await service.start(parse_command(message.content), flash_group, message, reply)
+        await service.start(
+            parse_command(message.content, flash_group), flash_group, message, reply
+        )
         if stage == "files":
             await service.respond(flash_group, replace(message, content="1"), reply)
         session = Mock()
@@ -265,7 +271,7 @@ async def test_batch_reports_unsubmitted_files_when_budget_or_configuration_chan
     http = flash_http
     service = ManagementService(http)
     config = flash_group
-    message = GroupMessage("one", "group", "admin", "https://qfile.qq.com/q/fixture")
+    message = GroupMessage("one", "group", "admin", FLASH_COMMAND)
     reply = AsyncMock()
 
     async def add(*args, **kwargs):
@@ -274,7 +280,7 @@ async def test_batch_reports_unsubmitted_files_when_budget_or_configuration_chan
 
     http.read.side_effect = add
     try:
-        await service.start(parse_command(message.content), config, message, reply)
+        await service.start(parse_command(message.content, config), config, message, reply)
         await service.respond(config, replace(message, content="1"), reply)
         await service.respond(
             config,
@@ -394,9 +400,9 @@ async def test_flash_transfer_selection_filters_files_and_never_retries(
     config.servers[0].panel_token = "fixture-panel-token"
     service = ManagementService(ExternalHTTP(http_session))
     reply = AsyncMock()
-    message = GroupMessage("one", "group", "admin", "https://qfile.qq.com/q/fixture")
+    message = GroupMessage("one", "group", "admin", FLASH_COMMAND)
     try:
-        await service.start(parse_command(message.content), config, message, reply)
+        await service.start(parse_command(message.content, config), config, message, reply)
         assert not parsed and not added
         await service.respond(config, replace(message, content="1", message_id="two"), reply)
         assert parsed == [{"url": "https://qfile.qq.com/q/fixture"}]

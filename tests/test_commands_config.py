@@ -6,8 +6,8 @@ from pydantic import ValidationError
 
 from l4d2_qq_bot.address import parse_address
 from l4d2_qq_bot.app import route_event
-from l4d2_qq_bot.commands import CommandKind, match_server, parse_command
-from l4d2_qq_bot.config import AppConfig, Settings, load_config
+from l4d2_qq_bot.commands import Command, CommandKind, match_server, parse_command
+from l4d2_qq_bot.config import AppConfig, GroupConfig, Settings, load_config
 from l4d2_qq_bot.demo import sample_config, sample_event
 
 
@@ -66,6 +66,73 @@ def test_voice_query_forms_match_the_same_server(text):
 def test_voice_queries_require_a_server_name(text):
     with pytest.raises(ValueError, match="请输入服务器快捷名"):
         parse_command(text)
+
+
+@pytest.mark.parametrize("separator", ["", " ", "\n", "　\r\n "])
+def test_flash_keyword_is_literal_and_only_the_link_goes_to_the_panel(separator):
+    group = GroupConfig(group_openid="group", flash_transfer_keyword="  Get+图  ")
+    url = "http://qfile.qq.com/q/Ab-c_123"
+    command = parse_command(f" <@bot> /Get+图{separator}{url}?ref=qq", group)
+    assert command == Command(CommandKind.FLASH, url)
+    assert parse_command(f"get+图 {url}", group) is None
+    assert parse_command(f"Gettt图 {url}", group) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "下载",
+        "下载地图 https://qfile.qq.com/q/abc",
+        "下载 ftp://qfile.qq.com/q/abc",
+        "下载 https://qfile.qq.com/q/",
+        "下载 https://qfile.qq.com/q/abc/extra",
+        "下载 https://qfile.qq.com/q/abc.vpk",
+        "下载 https://example.org/q/abc https://qfile.qq.com/q/abc",
+        "https://example.org/?下载=https://qfile.qq.com/q/abc",
+        "下载进度 https://qfile.qq.com/q/abc",
+    ],
+)
+def test_invalid_flash_messages_do_not_route(text):
+    event = sample_event()
+    event["d"]["content"] = text
+    assert route_event(event, sample_config()) is None
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        None,
+        42,
+        "取" * 81,
+        "取\n图",
+        "<@!bot> 取图",
+        "/取图",
+        "https://example.org/?next=",
+        "设置",
+        "重启1服",
+        "查询",
+        "帮助",
+        "connect",
+        "下载进度",
+        "下载进度 1服",
+    ],
+)
+def test_invalid_or_conflicting_flash_keywords_are_rejected(keyword):
+    with pytest.raises(ValidationError, match="flash_transfer_keyword"):
+        GroupConfig(group_openid="group", flash_transfer_keyword=keyword)
+
+
+def test_flash_keyword_does_not_consume_other_group_commands():
+    group = sample_config().groups[0]
+    group.overview_aliases = ["下载全部"]
+    assert parse_command("下载全部", group).kind == CommandKind.OVERVIEW
+    assert parse_command("下载进度 1服 地图.vpk", group) == Command(
+        CommandKind.DOWNLOAD_PROGRESS, "1服 地图.vpk"
+    )
+    url = "https://qfile.qq.com/q/abc"
+    assert parse_command(f"设置1服 say {url}", group) == Command(CommandKind.RCON, f"1服 say {url}")
+    group.flash_transfer_keyword = "https"
+    assert parse_command(url, group) is None
 
 
 def test_unmatched_server_and_group_do_not_route():

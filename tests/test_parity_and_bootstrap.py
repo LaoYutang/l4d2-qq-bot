@@ -114,5 +114,6 @@ async def test_all_query_routes_share_one_map_cache(local_server, http_session):
 def test_management_command_parser_keeps_raw_rcon_arguments():
     assert parse_command("设置 My Server say hello").argument == "My Server say hello"
     assert parse_command("重启1服").kind == CommandKind.RESTART
-    assert parse_command("https://qfile.qq.com/q/abc_123").kind == CommandKind.FLASH
-    assert parse_command("https://qfile.qq.com.evil.test/q/abc_123") is None
+    assert parse_command("https://qfile.qq.com/q/abc_123") is None
+    assert parse_command("下载 https://qfile.qq.com/q/abc_123").kind == CommandKind.FLASH
+    assert parse_command("下载 https://qfile.qq.com.evil.test/q/abc_123") is None

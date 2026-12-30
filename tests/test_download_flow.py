@@ -21,6 +21,7 @@ from l4d2_qq_bot.services import downloads
 from l4d2_qq_bot.services.management import ManagementService
 
 SHARE = "https://qfile.qq.com/q/fixture"
+FLASH_COMMAND = f"下载 {SHARE}"
 MAP = "测试 战役.vpk"
 PACK = "资料包.zip"
 FLASH_MAP = "M16 AR15.vpk"
@@ -129,7 +130,7 @@ async def download_flow(local_server, http_session, monkeypatch):
         event["d"].update(content=text, group_openid=group, id=message_id)
         event["d"]["timestamp"] = (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
         event["d"]["author"]["member_openid"] = member
-        if text != SHARE:
+        if text != FLASH_COMMAND:
             event["t"] = "GROUP_MESSAGE_CREATE"
         assert app.offer_event(event)
         await asyncio.wait_for(app.queue.join(), 3)
@@ -141,7 +142,7 @@ async def download_flow(local_server, http_session, monkeypatch):
         return body["content"]
 
     async def select_server(member="visitor"):
-        assert "1服" in await send(SHARE, member=member)
+        assert "1服" in await send(FLASH_COMMAND, member=member)
         assert MAP in await send("1", member=member)
 
     async def submit(selection="全部", *, age=0):
@@ -319,7 +320,7 @@ async def test_short_lived_flash_tasks_on_second_server(download_flow, monkeypat
         return [done] if 0.5 * tick <= now - first_read < 4 * tick else []
 
     flow.panel.snapshot = snapshot
-    assert "2服" in await flow.send(SHARE)
+    assert "2服" in await flow.send(FLASH_COMMAND)
     assert name in await flow.send("2")
     receipt = await flow.send("1")
     assert "已提交" in receipt and "无法确认" not in receipt
@@ -366,7 +367,7 @@ async def test_bound_task_follows_id_and_preserves_original_name(
     flow.files[0]["filename"] = FLASH_MAP
     row = {"id": "opaque-task_42", "filename": initial, "progress": 0}
     flow.panel.snapshot = lambda tasks: [{**task, **row} for task in tasks]
-    assert "2服" in await flow.send(SHARE)
+    assert "2服" in await flow.send(FLASH_COMMAND)
     assert FLASH_MAP in await flow.send("2")
     assert "已提交" in await flow.send("1")
     selection_id = flow.replies[2][1]["msg_id"]

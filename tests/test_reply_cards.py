@@ -507,7 +507,7 @@ async def test_flash_choices_and_submission_result_are_plain_text(direct):
     original = GroupMessage.from_payload(sample_event())
     try:
         for message_id, content in [
-            ("share", "https://qfile.qq.com/q/fixture"),
+            ("share", "下载 https://qfile.qq.com/q/fixture"),
             ("select-server", "1"),
             ("select-file", "全部"),
         ]:

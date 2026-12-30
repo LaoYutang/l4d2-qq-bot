@@ -23,6 +23,7 @@
       "compact_overview": false,
       "direct_server_query": false,
       "allow_non_admin_flash_transfer": false,
+      "flash_transfer_keyword": "下载",
       "admin_openids": [],
       "admin_remarks": {},
       "hh_room_id": "",

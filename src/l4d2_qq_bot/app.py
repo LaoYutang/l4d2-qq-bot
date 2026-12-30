@@ -13,6 +13,7 @@ from .cards.markdown import markdown_card, markdown_text_pages
 from .cards.renderer import CardRenderer
 from .cards.views import clean_text, overview_card, server_card, voice_card, with_display_name
 from .commands import (
+    FLASH_LINK,
     Command,
     CommandKind,
     match_rcon_target,
@@ -147,6 +148,15 @@ class BotApplication:
         # Fonts are cached by Pillow. Keep the renderer in one thread at a time.
         self._render_lock = asyncio.Lock()
 
+    def _is_session_reply(self, message: GroupMessage) -> bool:
+        # A shared link is never a selection or cancellation. Explicit commands
+        # still go through the normal parser and can start a new operation.
+        return bool(
+            self.management
+            and self.management.has_session(message)
+            and not FLASH_LINK.search(message.content)
+        )
+
     def offer_event(self, payload: dict[str, Any]) -> bool:
         message = GroupMessage.from_payload(payload)
         if message is None:
@@ -156,12 +166,12 @@ class BotApplication:
         group = next(
             (item for item in self.config.groups if item.group_openid == message.group_openid), None
         )
-        pending = bool(group and self.management and self.management.has_session(message))
+        pending = group is not None and self._is_session_reply(message)
         try:
             command = parse_command(message.content, group)
             if group is None and (command is None or command.kind != CommandKind.GROUP_ID):
                 return True
-            if command is None and not (self.management and self.management.has_session(message)):
+            if command is None and not pending:
                 return True
             if (
                 command is not None
@@ -441,7 +451,7 @@ class BotApplication:
         group = next(
             (item for item in config.groups if item.group_openid == message.group_openid), None
         )
-        pending = bool(group and self.management and self.management.has_session(message))
+        pending = group is not None and self._is_session_reply(message)
         management_kinds = {CommandKind.RCON, CommandKind.RESTART, CommandKind.FLASH}
 
         async def respond():
@@ -500,6 +510,7 @@ class BotApplication:
                 )
             return
         if command.kind == CommandKind.HELP:
+            flash_usage = f"{group.flash_transfer_keyword} QQ 闪传链接"
             await self._card(
                 reply,
                 Card(
@@ -514,6 +525,7 @@ class BotApplication:
                                 "服务器列表 / 服务器列表 2",
                                 "connect IP:端口",
                                 "语音1服 / 查询1服语音 / 1服语音",
+                                flash_usage,
                                 "下载进度 / 下载进度 1服 文件名.vpk",
                                 "帮助",
                             ),
@@ -529,7 +541,7 @@ class BotApplication:
                             "语音 服务器名 / 查询服务器名语音 / 服务器名语音",
                             "设置 服务器名 指令",
                             "重启 服务器名",
-                            "QQ 闪传链接",
+                            flash_usage,
                             "下载进度 / 下载进度 1服 文件名.vpk",
                             "获取群ID",
                             "获取用户ID / 获取用户ID @某人",

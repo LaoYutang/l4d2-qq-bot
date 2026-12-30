@@ -12,6 +12,9 @@ from .address import normalize_name, parse_address
 if TYPE_CHECKING:
     from .config import GroupConfig, ServerConfig
 
+DEFAULT_FLASH_TRANSFER_KEYWORD = "下载"
+FLASH_LINK = re.compile(r"https?://qfile\.qq\.com/q/[A-Za-z0-9_-]+(?=$|[\s。，；,;?#])")
+
 
 class CommandKind(StrEnum):
     HELP = "help"
@@ -43,6 +46,11 @@ def command_text(content: str) -> str:
 
 def parse_command(content: str, group: GroupConfig | None = None) -> Command | None:
     content = command_text(content)
+    keyword = group.flash_transfer_keyword if group else DEFAULT_FLASH_TRANSFER_KEYWORD
+    if keyword and content.startswith(keyword):
+        if link := FLASH_LINK.match(content[len(keyword) :].lstrip()):
+            return Command(CommandKind.FLASH, link[0])
+
     command = _parse_builtin(content)
     if group and group.overview_aliases:
         key = content.casefold()
@@ -55,6 +63,7 @@ def parse_command(content: str, group: GroupConfig | None = None) -> Command | N
         command is None
         and group
         and group.direct_server_query
+        and not FLASH_LINK.search(content)
         and match_server(group.servers, content)
     ):
         return Command(CommandKind.QUERY, content)
@@ -66,9 +75,20 @@ def parse_command(content: str, group: GroupConfig | None = None) -> Command | N
     return command
 
 
+def flash_keyword_available(keyword: str) -> bool:
+    if keyword.casefold() in {"connect", "确认", "全部"} or re.match(r"下载进度(?:\s|$)", keyword):
+        return False
+    try:
+        return _parse_builtin(keyword.casefold()) is None
+    except ValueError:
+        return False
+
+
 def overview_alias_available(alias: str, servers: list[ServerConfig]) -> bool:
     # Restart confirmations and flash-transfer selections are handled outside the parser.
     if alias in {"确认", "全部"} or re.fullmatch(r"[0-9]{1,3}(?:\s+[0-9]{1,3})*", alias):
+        return False
+    if FLASH_LINK.search(alias.casefold()):
         return False
     try:
         command = _parse_builtin(alias.casefold())
@@ -100,8 +120,6 @@ def _parse_builtin(content: str) -> Command | None:
     for prefix, kind in (("设置", CommandKind.RCON), ("重启", CommandKind.RESTART)):
         if content.startswith(prefix):
             return Command(kind, content.removeprefix(prefix).strip())
-    if match := re.search(r"https?://qfile\.qq\.com/q/[A-Za-z0-9_-]+(?=$|[\s。，；,;?#])", content):
-        return Command(CommandKind.FLASH, match[0])
     voice_argument = None
     if content.startswith("语音"):
         voice_argument = content.removeprefix("语音").strip()

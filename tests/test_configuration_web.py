@@ -1,5 +1,6 @@
 import asyncio
 import json
+from itertools import count
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -8,9 +9,11 @@ from l4d2_qq_bot.app import BotApplication
 from l4d2_qq_bot.config import Settings, load_config
 from l4d2_qq_bot.config_store import ConfigStore
 from l4d2_qq_bot.demo import sample_config, sample_event, sample_statuses
+from l4d2_qq_bot.integrations.http import ExternalHTTP
 from l4d2_qq_bot.qq.protocol import GroupMessage
 from l4d2_qq_bot.qq.replies import ReplySession
 from l4d2_qq_bot.runtime import integrations
+from l4d2_qq_bot.services.management import ManagementService
 from l4d2_qq_bot.services.query import QueryService
 from l4d2_qq_bot.web import create_web_app
 
@@ -248,6 +251,61 @@ async def test_direct_server_query_is_opt_in_and_applies_per_group_on_save(
         assert query.await_count == 2
         assert client.send_group.await_args.args[1] == "explicit"
         assert load_config(path).groups[0].direct_server_query is False
+    finally:
+        await app.close()
+
+
+async def test_flash_keyword_migrates_and_changes_live_without_enabling_bare_links(
+    local_server, http_session, tmp_path, monkeypatch
+):
+    path = tmp_path / "config.json"
+    legacy = {"groups": [{"group_openid": "DEMO_GROUP_OPENID"}, {"group_openid": "OTHER"}]}
+    app, client, _, url = await start_configurable_bot(
+        legacy, path, local_server, http_session, monkeypatch
+    )
+    app.management = ManagementService(ExternalHTTP(http_session))
+    field = "flash_transfer_keyword"
+    link = "https://qfile.qq.com/q/example"
+    ids = count()
+
+    async def send(text):
+        event = sample_event()
+        event["d"].update(content=text, id=f"command-{next(ids)}")
+        assert app.offer_event(event)
+        if app.queue.empty():
+            return None
+        client.send_group.reset_mock()
+        await asyncio.wait_for(app.queue.join(), 1)
+        client.send_group.assert_awaited_once()
+        return client.send_group.await_args.args[3]
+
+    try:
+        async with http_session.get(url, headers=HEADERS) as response:
+            data = await response.json()
+        assert [g[field] for g in data["config"]["groups"]] == ["下载", "下载"]
+        assert json.loads(path.read_text(encoding="utf-8")) == legacy
+        assert await send(link) is None
+        assert "仅管理员" in (await send(f"下载 {link}"))["content"]
+
+        data["config"]["groups"][0][field] = "下载进度"
+        async with http_session.post(url, headers=HEADERS, json=data) as response:
+            assert response.status == 400
+            error = (await response.json())["errors"][0]
+            assert error["field"] == f"groups.0.{field}" and "冲突" in error["message"]
+        assert json.loads(path.read_text(encoding="utf-8")) == legacy
+
+        for value, current, old in [("  取图  ", "取图", "下载"), ("   ", "下载", "取图")]:
+            data["config"]["groups"][0][field] = value
+            async with http_session.post(url, headers=HEADERS, json=data) as response:
+                assert response.status == 200
+            assert load_config(path).groups[0].flash_transfer_keyword == current
+            assert await send(link) is None
+            assert await send(f"{old} {link}") is None
+            assert "仅管理员" in (await send(f"{current}{link}"))["content"]
+            assert f"{current} QQ 闪传链接" in (await send("帮助"))["markdown"]["content"]
+            async with http_session.get(url, headers=HEADERS) as response:
+                data = await response.json()
+            assert [g[field] for g in data["config"]["groups"]] == [current, "下载"]
     finally:
         await app.close()
 

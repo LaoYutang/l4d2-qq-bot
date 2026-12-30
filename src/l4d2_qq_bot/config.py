@@ -9,7 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .address import normalize_name, parse_address
-from .commands import command_text, overview_alias_available
+from .commands import (
+    DEFAULT_FLASH_TRANSFER_KEYWORD,
+    command_text,
+    flash_keyword_available,
+    overview_alias_available,
+)
 
 MAX_OVERVIEW_ALIASES = 20
 
@@ -110,10 +115,22 @@ class GroupConfig(ConfigModel):
     compact_overview: bool = False
     direct_server_query: bool = False
     allow_non_admin_flash_transfer: bool = Field(default=False, strict=True)
+    flash_transfer_keyword: str = Field(default=DEFAULT_FLASH_TRANSFER_KEYWORD, max_length=80)
     admin_openids: list[str] = Field(default_factory=list)
     admin_remarks: dict[str, Annotated[str, Field(max_length=80)]] = Field(default_factory=dict)
     hh_room_id: str = ""
     servers: list[ServerConfig] = Field(default_factory=list, max_length=32)
+
+    @field_validator("flash_transfer_keyword")
+    @classmethod
+    def valid_flash_transfer_keyword(cls, value: str) -> str:
+        if not value:
+            return DEFAULT_FLASH_TRANSFER_KEYWORD
+        if not value.isprintable() or "://" in value or command_text(value) != value:
+            raise ValueError("闪传关键词不能含控制字符、网址或前导 /、机器人提及标记")
+        if not flash_keyword_available(value):
+            raise ValueError("闪传关键词与已有指令冲突，请换一个关键词")
+        return value
 
     @field_validator("overview_aliases", mode="before")
     @classmethod
